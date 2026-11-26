@@ -1,0 +1,142 @@
+//! Exercises the whole desktop-app path without the GUI: sign in, open a
+//! conversation, send a message, run the agent, save its reply, then read the
+//! branch back.
+//!
+//!     cargo run -p agent-demo --example end_to_end -- "What is 2+3? Use the sum tool."
+
+use std::sync::Arc;
+
+use agent_demo_lib::agent::EventSink;
+use agent_demo_lib::client::ServerClient;
+use agent_demo_lib::commands::run_turn;
+use agent_demo_lib::config::Config;
+use agent_demo_lib::events::AgentEvent;
+use agent_demo_lib::state::AppState;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    dotenv::dotenv().ok();
+
+    let config = Config::from_env()?;
+    let server = ServerClient::new(config.server_url.clone());
+    let state = AppState::new(config, server);
+
+    println!("server: {}", state.config.server_url);
+
+    let user = state
+        .server
+        .login("demo", "000000")
+        .await
+        .map_err(|error| anyhow::anyhow!("login failed: {error}"))?;
+    println!("signed in as {}\n", user.username);
+
+    let models = state.server.list_models().await?;
+    println!("models: {}", models.len());
+    for model in &models {
+        println!("  - {}", model.display_name);
+    }
+
+    let conversation = state
+        .server
+        .create_conversation(Some("End to end check".to_string()), None, None)
+        .await?;
+    println!("\nconversation: {}", conversation.id);
+
+    let prompt = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "What is 2+3? Use the sum tool.".to_string());
+
+    let sink: EventSink = Arc::new(|event| match event {
+        AgentEvent::ReasoningDelta { text } => eprint!("[thinking] {text}"),
+        AgentEvent::TextDelta { text } => print!("{text}"),
+        AgentEvent::ToolCall {
+            tool_name, input, ..
+        } => eprintln!("\n[tool] {tool_name} {input}"),
+        AgentEvent::ToolResult {
+            output,
+            is_error,
+            ..
+        } => eprintln!("[result] {output} (is_error={is_error})"),
+        AgentEvent::Error { message } => eprintln!("[error] {message}"),
+        _ => {}
+    });
+
+    println!("\n--- run ---");
+    run_turn(
+        &state,
+        conversation.id.clone(),
+        None,
+        prompt,
+        uuid::Uuid::new_v4().to_string(),
+        sink,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("run failed: {error}"))?;
+
+    println!("\n\n--- stored ---");
+    let detail = state.server.get_conversation(&conversation.id).await?;
+
+    println!("title: {}", detail.conversation.title);
+    println!("leaf:  {:?}", detail.conversation.current_leaf_turn_id);
+    println!("path:  {} turns", detail.path.len());
+
+    for turn in &detail.path {
+        println!("\n  {} ({})", turn.role, turn.id);
+        for part in &turn.parts {
+            let body = part
+                .text
+                .clone()
+                .or_else(|| part.data.as_ref().map(|data| data.to_string()))
+                .unwrap_or_default();
+            println!("    {:<12} {}", part.kind, body);
+        }
+    }
+
+    // Fork from the first user turn: the new turn becomes a sibling of the
+    // agent's reply, and the new branch keeps the turn it forked from.
+    let fork_from = detail
+        .path
+        .iter()
+        .find(|turn| turn.role == "user")
+        .map(|turn| turn.id.clone())
+        .expect("the conversation has a user turn");
+
+    println!("\n\n--- forking from {fork_from} ---");
+
+    let fork_sink: EventSink = Arc::new(|event| match event {
+        AgentEvent::TextDelta { text } => print!("{text}"),
+        AgentEvent::ToolCall { tool_name, .. } => eprintln!("[tool] {tool_name}"),
+        AgentEvent::Error { message } => eprintln!("[error] {message}"),
+        _ => {}
+    });
+
+    run_turn(
+        &state,
+        conversation.id.clone(),
+        Some(fork_from),
+        "Now do it the other way round: subtract 3 from 2.".to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        fork_sink,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("fork failed: {error}"))?;
+
+    let after = state.server.get_conversation(&conversation.id).await?;
+
+    println!("\n\n--- the tree after the fork ---");
+    for turn in &after.turns {
+        println!(
+            "  {:<7} parent={:<40} {}",
+            turn.role,
+            turn.parent_turn_id.as_deref().unwrap_or("-"),
+            turn.id
+        );
+    }
+
+    println!("\nactive path:");
+    for turn in &after.path {
+        println!("  {:<7} {}", turn.role, turn.id);
+    }
+
+    Ok(())
+}

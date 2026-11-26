@@ -1,0 +1,43 @@
+# Demo Agent
+
+A desktop agent that answers questions, calls tools, runs background jobs, and spawns sub-agents — built on a conversation tree so any exchange can be branched and re-explored.
+
+## Language
+
+**Conversation**:
+A named, owned thread of turns. The unit the user browses in the sidebar; it holds a system prompt and a tree of turns.
+_Avoid_: Thread, Session, Chat
+
+**Turn**:
+One node in a conversation's tree — either a single user input, or one complete agent reply.
+_Avoid_: Message, Chat Message, Prompt, Entry
+
+**Part**:
+An ordered component of an agent turn — reasoning, text, a tool call, or a tool result. A turn is only ever read and written as a whole set of parts.
+_Avoid_: Chunk, Block, Segment
+
+**Fork**:
+Starting a second branch from a user turn, so the original and the new branch share everything up to that turn.
+_Avoid_: Branch, Clone, Copy, Edit
+
+**Branch**:
+A root-to-leaf chain of turns within a conversation. A conversation may hold several; exactly one is active at a time.
+_Avoid_: Path, Lineage, Thread
+
+**Agent**:
+The LLM-driven participant that produces turns and decides which tools to call.
+_Avoid_: Assistant, Bot, Model
+
+**Tool**:
+A named capability the agent may invoke during a turn. Always runs without approval in this demo.
+_Avoid_: Function, Command, Action
+
+**Task**:
+A long-running job the agent starts and returns from immediately. The agent later obtains the task's result and carries on.
+_Avoid_: Job, Background Job, Future
+
+**Sub-agent**:
+A nested agent run invoked as a tool. It cannot create further sub-agents.
+_Avoid_: Child Agent, Worker Agent, Delegate
+
+> **Note — vocabulary clash with the UI layer.** MUI X Chat calls these `ChatMessage` and `ChatMessagePart`, and calls a conversation a "thread". That is the UI's vocabulary, not the domain's. Domain code says Turn, Part and Conversation; the mapping to MUI types happens only at the frontend boundary.

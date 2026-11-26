@@ -1,0 +1,363 @@
+# Implementation Plan — Demo Agent
+
+Target: a Tauri v2 desktop app that chats with a local LLM through rig, storing conversations in Postgres behind an axum server, rendering an agent-style conversation with MUI X Chat.
+
+Decisions this plan implements are recorded in [GLOSSARY.md](../GLOSSARY.md) and [adr/](adr/).
+
+---
+
+## 1. Architecture
+
+```
+┌─────────────────────────────────────────────┐
+│ React + MUI X Chat  (frontend)             │
+│   invoke() ─────────────► Tauri commands    │
+│   Channel<AgentEvent> ◄── streaming         │
+└──────────────┬──────────────────────────────┘
+               │  (Tauri = BFF; the frontend never
+               │   talks to axum directly)
+┌──────────────▼──────────────────────────────┘
+│ Tauri (src-tauri)                           │
+│   • agent loop (rig-agent)                  │
+│   • tools: arithmetic, time, fs, task, sub  │
+│   • in-memory task registry                 │
+│   • HTTP Basic client → axum                │
+└──────────────┬──────────────────────────────┘
+               │  HTTP + Authorization: Basic
+┌──────────────▼──────────────────────────────┐
+│ axum (server)                               │
+│   auth · conversations · turns · parts      │
+│   models catalogue                          │
+└──────────────┬──────────────────────────────┘
+               │  sqlx
+        ┌──────▼───────┐
+        │   Postgres   │  agent_demo
+        └──────────────┘
+```
+
+The LLM is Ollama, reached through its Anthropic-compatible `POST /v1/messages` (see [adr/0002](adr/0002-ollama-serves-the-anthropic-messages-api.md)).
+
+---
+
+## 2. Database
+
+Single migration, `server/migrations/0001_init.sql`, applied by `sqlx::migrate!` at startup. The migration creates **tables only** — the `agent_demo` database already exists and is used as-is; nothing in the server creates or drops a database.
+
+```sql
+CREATE TABLE users (
+    id          TEXT PRIMARY KEY,
+    username    TEXT NOT NULL UNIQUE,
+    password    TEXT NOT NULL,               -- plain text on purpose (demo)
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE models (
+    id            TEXT PRIMARY KEY,          -- 'gpt-oss:20b'
+    display_name  TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE conversations (
+    id                  TEXT PRIMARY KEY,
+    owner_id            TEXT NOT NULL REFERENCES users(id),
+    title               TEXT NOT NULL DEFAULT 'New conversation',
+    system_prompt       TEXT NOT NULL DEFAULT '',
+    model_id            TEXT NOT NULL REFERENCES models(id),
+    current_leaf_turn_id TEXT,               -- active branch pointer (FK added below)
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE turns (
+    id              TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    parent_turn_id  TEXT REFERENCES turns(id),
+    role            TEXT NOT NULL CHECK (role IN ('user', 'agent')),
+    system_prompt   TEXT NOT NULL,           -- snapshot taken when the turn was made
+    model_id        TEXT NOT NULL REFERENCES models(id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE parts (
+    id        TEXT PRIMARY KEY,
+    turn_id   TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    ordinal   INT  NOT NULL,
+    kind      TEXT NOT NULL CHECK (kind IN ('text','reasoning','tool_call','tool_result','error')),
+    text      TEXT,                          -- prose kinds
+    data      JSONB,                         -- structured kinds
+    UNIQUE (turn_id, ordinal)
+);
+
+ALTER TABLE conversations
+    ADD CONSTRAINT conversations_current_leaf_fk
+    FOREIGN KEY (current_leaf_turn_id) REFERENCES turns(id);
+
+CREATE INDEX turns_conversation_idx  ON turns (conversation_id);
+CREATE INDEX turns_parent_idx        ON turns (parent_turn_id);
+CREATE INDEX parts_turn_idx          ON parts (turn_id, ordinal);
+```
+
+**Seed** (same migration, idempotent): user `demo` / `000000` with a fixed id; models `gpt-oss:20b` and `qwen3:32b`.
+
+**Ids are TEXT, not UUID.** The MUI runtime owns the id of the user message it optimistically renders, and the frontend passes that id to Tauri so the UI message and the persisted turn are the same row. UUID columns would force a second identity and a reconciliation step.
+
+**Ordering** comes from the tree, not from a position column on `turns`: a path is reconstructed by walking up `parent_turn_id` from the leaf. `parts.ordinal` exists because parts are written in a second insert and their order must be a fact of the data, not of the query plan.
+
+**Append-only.** No route edits or deletes a turn or a part. The only mutations are `current_leaf_turn_id`, the conversation's settings, and inserting new turns.
+
+---
+
+## 3. axum server (`server/`)
+
+```
+server/src/
+  main.rs        bootstrap: config, pool, migrations, router
+  config.rs      .env → Config { database_url, bind_addr }
+  auth.rs        Basic auth extractor → AuthUser
+  db.rs          pool + query helpers
+  routes/
+    auth.rs        POST /auth/login
+    models.rs      GET  /models
+    conversations.rs
+                  GET  /conversations
+                  POST /conversations
+                  GET  /conversations/:id            → settings + full turn tree
+                  PATCH /conversations/:id           → title / system_prompt / model_id
+                  POST /conversations/:id/messages   → create user turn
+                  POST /conversations/:id/fork       → create user turn on a chosen parent
+                  POST /conversations/:id/branch     → set active leaf
+```
+
+**Auth.** `Authorization: Basic base64(user:pass)`. An extractor decodes it, looks the user up, and compares the password in plain text. Every route except `POST /auth/login` requires it. The frontend never sees this header — Tauri holds the credential and attaches it.
+
+**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` creates a user turn parented on the requested `parent_turn_id` and advances the pointer to it — this is the fork, and it is the only way a second branch comes into existence. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
+
+**Reading a conversation.** `GET /conversations/:id` returns the conversation plus every turn and its parts. The client reconstructs the active path locally by walking up from `current_leaf_turn_id`; the server returns the whole tree so the branch switcher can show what else exists.
+
+**Prompt reconstruction** (server-side helper, used by Tauri): given the active path, produce the ordered turn list. The agent turn → rig messages conversion lives in Tauri, not here, because rig is a Tauri-side dependency.
+
+**Migrations.** `sqlx::migrate!("./migrations")` runs at startup, so the schema is created on first run. No `sqlx-cli` invocation needed.
+
+---
+
+## 4. Tauri backend (`src-tauri/`)
+
+```
+src-tauri/src/
+  lib.rs        builder, state, command registration
+  config.rs     .env → ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY | ANTHROPIC_AUTH_TOKEN,
+                SERVER_URL, WORKSPACE_DIR
+  client.rs     rig Anthropic client construction
+  agent.rs      the agent loop, history rebuild, streaming → AgentEvent
+  tools.rs      tool definitions
+  tasks.rs      in-memory task registry
+  events.rs     AgentEvent enum (the IPC protocol)
+  commands.rs   the tauri::command surface
+```
+
+### 4.1 rig client
+
+```rust
+let client = AnthropicConfig::new(api_key)
+    .with_base_url(base_url)          // http://localhost:11434
+    .client();
+let mut model = client.completion(model_id);   // e.g. "gpt-oss:20b"
+model.wire = model.wire.clone().with_default_max_tokens(4096);
+```
+
+`with_default_max_tokens` is required: Anthropic's wire mandates `max_tokens`, and rig derives it from its catalogue of Claude model ids — an Ollama id like `gpt-oss:20b` is not in that catalogue, so without an explicit default every request is rejected locally before it reaches the network. Strict tool schemas are left off (`with_strict_tools` not called) because Ollama does not implement Anthropic's constrained schemas.
+
+### 4.2 The agent
+
+`AgentBuilder::new(model).preamble(system_prompt).max_tokens(4096).tool(…)` for each tool, built per run so the system prompt and model come from the conversation. `agent.prompt(user_text).history(previous).max_turns(N).stream()` yields `MultiTurnStreamItem`, which is already `Serialize`.
+
+### 4.3 Rebuilding history
+
+The path's turns are converted back to rig `Message`s:
+
+- user turn → `Message::user(text)`
+- agent turn → a *sequence*: accumulate consecutive text / tool_call parts into one assistant message, close it when a `tool_result` part appears, emit `Message::user([tool_result])`, then continue accumulating.
+
+```
+parts: [text "let me look", tool_call sum, tool_result 5, text "the answer is 5"]
+   →  Message::assistant([Text, ToolCall])
+      Message::user([ToolResult])
+      Message::assistant([Text])
+```
+
+**Reasoning parts are displayed but not replayed** — they are not sent back to the model, which keeps prior thinking out of the context and avoids the signed-thinking-block problem.
+
+### 4.4 Tools
+
+| Tool | Purpose |
+|---|---|
+| `current_timestamp()` | RFC 3339 now |
+| `sum(a, b)` / `subtract(a, b)` | arithmetic (from the draft) |
+| `start_task(kind, payload)` | spawn a background job, return its id |
+| `check_task(task_id)` | poll a job's status and result |
+| `spawn_subagent(task)` | run a nested agent, return its answer |
+
+All run without approval, per the draft.
+
+**There is no filesystem access of any kind.** The agent cannot read, list, or write local files. This is a structural guarantee rather than a sandboxing decision — there is no configured root to widen, so no tool can be pointed at the filesystem later by editing configuration.
+
+`spawn_subagent` builds a second agent with the same model but **without** `spawn_subagent` in its toolset — that is how "sub-agents cannot create sub-agents" is enforced. It runs to completion and returns the final answer plus a summary of the tool calls it made, so nothing the sub-agent did is silently dropped.
+
+### 4.5 Tasks
+
+In-memory registry in the Tauri process (`Mutex<HashMap<String, TaskEntry>>`); a task is a `tokio::spawn`. App-defined kinds: `sleep` (ms, message) and `count_primes` (limit). `check_task` waits up to ~2 s before answering `running`, so a model polling in a loop does not spin.
+
+### 4.6 IPC protocol
+
+Rust emits a domain event enum over the Tauri `Channel`; the frontend maps it to MUI chunks (see §5.2).
+
+```rust
+#[serde(tag = "type", rename_all = "camelCase")]
+enum AgentEvent {
+    RunStarted   { turn_id: String },
+    BlockStarted { kind: String },          // "text" | "reasoning"
+    TextDelta    { text: String },
+    ReasoningDelta { text: String },
+    BlockEnded   { kind: String },
+    ToolCall     { tool_call_id: String, tool_name: String, input: Value },
+    ToolResult   { tool_call_id: String, tool_name: String, output: Value, is_error: bool },
+    RunFinished  { status: String },        // completed | failed | cancelled
+    Error        { message: String },
+}
+```
+
+Blocks open and close explicitly rather than being inferred from the kind of the
+next delta: a reply can contain two text blocks in a row, and inferring the
+boundary from the next delta would silently merge them.
+
+### 4.7 Command surface
+
+```
+login(username, password)                  → UserDto
+logout()                                   → ()
+list_models()                              → ModelDto[]
+list_conversations()                       → ConversationDto[]
+create_conversation(title?, system_prompt?, model_id?) → ConversationDto
+get_conversation(id)                       → { conversation, turns }
+update_conversation(id, patch)             → ConversationDto
+send_message(conversation_id, content, user_message_id, on_event: Channel<AgentEvent>) → ()
+fork_message(conversation_id, parent_turn_id, content, user_message_id, on_event) → ()
+switch_branch(conversation_id, leaf_turn_id) → ()
+cancel_run(conversation_id)                → ()
+```
+
+`send_message` creates the user turn (server), runs the agent, then writes the assistant turn (server) with all its parts in one transaction. On failure or cancellation the assistant turn is still written, with whatever parts arrived plus an `error` part.
+
+Cancellation uses a per-conversation `CancellationToken`; the frontend's `cancel()` on the `ReadableStream` invokes `cancel_run`.
+
+---
+
+## 5. Frontend (`src/`)
+
+```
+src/
+  main.tsx
+  App.tsx                    login gate → chat
+  tauri/
+    commands.ts              typed invoke() wrappers
+    events.ts                AgentEvent types
+  chat/
+    ChatView.tsx             <ChatBox> + conversation list + model picker
+    adapter.ts               ChatAdapter implementation
+    mapEvents.ts             AgentEvent → ChatMessageChunk
+    mapParts.ts              DB part → ChatMessagePart
+    renderers.tsx            custom part renderers
+  api/
+    preview.ts               conversation preview helper (MUI ships no equivalent)
+  state/
+    useSession.ts            login state
+```
+
+### 5.1 Adapter
+
+`sendMessage` returns a `ReadableStream<ChatMessageChunk>` — MUI's contract; there is no async-iterable support. The stream's `start` creates a `Channel<AgentEvent>`, wires `onmessage` to `mapEvents`, and invokes `send_message`; `cancel` invokes `cancel_run`.
+
+The user message id the runtime generated is passed through to Tauri so the persisted turn and the rendered message share one id.
+
+### 5.2 Mapping
+
+| AgentEvent | MUI chunk |
+|---|---|
+| `RunStarted` | `start` |
+| `ReasoningDelta` | `reasoning-start` / `reasoning-delta` / `reasoning-end` |
+| `TextDelta` | `text-start` / `text-delta` / `text-end` |
+| `ToolCall` | `tool-input-start` (`dynamic: true`) + `tool-input-available` |
+| `ToolResult` | `tool-output-available` |
+| `RunFinished` | `finish` (always emitted — without it the message ends in `status: 'error'`) |
+
+`mapEvents` keeps a small amount of state to know when a text or reasoning block opens and closes.
+
+### 5.3 Agent-style rendering
+
+MUI's default `dynamic-tool` rendering is already an agent tool card (header, state chip, collapsible input and output), and `reasoning` already renders as a collapsible disclosure. Two custom renderers add polish:
+
+- `step-start` — MUI renders this as an empty separator; a custom renderer draws a visible step divider.
+- `dynamic-tool` — a custom card with a per-tool icon and auto-expansion while the call is still running.
+
+Tool-call parts are emitted with `dynamic: true`, which is what makes MUI create a `dynamic-tool` part rather than a `tool` part. On `tool-input-available` the `dynamic` flag is cast, because the chunk type does not carry it when no tools are registered — the part is already created by `tool-input-start`, so omitting it is equally correct.
+
+### 5.4 Conversation list
+
+One entry per conversation. The preview text is derived from the last turn's text parts and written into `subtitle`; MUI ships no helper for this, so we write one.
+
+---
+
+## 6. `.env`
+
+```
+ANTHROPIC_BASE_URL=http://localhost:11434
+ANTHROPIC_AUTH_TOKEN=…            # inert: Ollama ignores auth
+ANTHROPIC_API_KEY=…               # optional; takes precedence if present
+ANTHROPIC_MODEL=gpt-oss:20b       # default when a conversation does not pick one
+SERVER_URL=http://127.0.0.1:3100   # where Tauri finds axum
+DATABASE_URL=postgres://…
+BIND_ADDR=0.0.0.0:3100
+```
+
+**The `.env` file wins over the inherited process environment.** When a
+`.env` file is found it is the whole truth; the process environment is not
+consulted at all. Without this rule, a shell that exports `ANTHROPIC_BASE_URL`
+for some other tool silently redirects the app — which is exactly what
+happened during development. Only when no `.env` file exists does the app
+fall back to the environment, so it can still run with values injected by a
+supervisor.
+
+The loader lives in the server crate (`server::envfile`), which the desktop app
+depends on, so both processes read the file the same way.
+
+---
+
+## 7. Build order
+
+1. **server** — migrations, seed, auth, models, conversations API. Verify with `curl`.
+2. **src-tauri** — rig client, tools, agent loop, commands, channel. Verify by driving a run from a test command.
+3. **frontend** — login gate, conversation list, ChatBox with a live adapter.
+4. **fork + branch switching** — server routes, then the branch badge and switcher.
+5. **tasks + sub-agents** — registry, tools, and the agent's poll loop.
+6. **polish** — renderers, conversation previews, error states.
+
+---
+
+## 8. Known constraints
+
+- **Ollama ignores authentication.** The token in `.env` is inert; the app will work with any value.
+- **The provider tolerates consecutive same-role messages.** Replaying tool history produces `assistant → user(tool_result) → assistant`, and two consecutive user messages can occur on a forked path. Verified against Ollama's Anthropic-compatible endpoint (HTTP 200). A move to the real Anthropic API would require merging same-role messages when building the prompt.
+- **Reasoning is not replayed to the model** — displayed only.
+- **Tasks do not survive quitting the app** ([adr/0004](adr/0004-background-tasks-run-in-the-desktop-app.md)); their results do, because they are persisted as parts of the turn.
+- **The model catalogue is hand-seeded**, not synced from Ollama's `/v1/models`. Adding a model is one row.
+- **Local model latency is the dominant UX factor**: ~7.3 s per short turn on `gpt-oss:20b`, ~12 s on `qwen3:32b`.
+
+---
+
+## 9. Out of scope
+
+- Real Anthropic API support (deliberately, per [adr/0002](adr/0002-ollama-serves-the-anthropic-messages-api.md)).
+- Editing or deleting turns.
+- Tool approval UI — every tool runs automatically, per the draft.
+- Persisted background tasks.
+- Multiple users beyond the seeded `demo` account.

@@ -1,0 +1,127 @@
+import { Channel } from '@tauri-apps/api/core';
+import type { ChatAdapter, ChatMessage, ChatMessageChunk } from '@mui/x-chat/core';
+
+import {
+  cancelRun,
+  forkMessage,
+  sendMessage,
+} from '../tauri/commands';
+import type { AgentEvent } from '../tauri/events';
+import { ChunkMapper } from './mapEvents';
+
+export interface AdapterOptions {
+  /** The conversation the message belongs to. */
+  getConversationId: () => string | undefined;
+  /** When set, the message starts a new branch from this turn. */
+  getForkParent?: () => string | undefined;
+  /** Called once the run has finished and the turn has been saved. */
+  onRunComplete?: () => void;
+}
+
+/** The text of a user's message. */
+function messageText(message: ChatMessage): string {
+  return message.parts
+    .filter((part): part is Extract<typeof part, { type: 'text' }> =>
+      part.type === 'text',
+    )
+    .map((part) => part.text)
+    .join('');
+}
+
+/**
+ * The adapter MUI X Chat talks to.
+ *
+ * It returns a `ReadableStream` because that is what the chat runtime
+ * expects; the Tauri channel delivers events into it as they arrive.
+ */
+export function createAdapter(options: AdapterOptions): ChatAdapter {
+  return {
+    async sendMessage({ message, signal }) {
+      const content = messageText(message);
+      const conversationId = options.getConversationId();
+
+      if (!conversationId) {
+        throw new Error('No conversation is selected.');
+      }
+
+      const forkParent = options.getForkParent?.();
+      let closed = false;
+
+      const stream = new ReadableStream<ChatMessageChunk>({
+        async start(controller) {
+          const mapper = new ChunkMapper();
+          const channel = new Channel<AgentEvent>();
+
+          channel.onmessage = (event) => {
+            if (closed) {
+              return;
+            }
+
+            for (const chunk of mapper.map(event)) {
+              try {
+                controller.enqueue(chunk);
+              } catch {
+                closed = true;
+                return;
+              }
+            }
+          };
+
+          try {
+            if (forkParent) {
+              await forkMessage(
+                conversationId,
+                forkParent,
+                content,
+                message.id,
+                channel,
+              );
+            } else {
+              await sendMessage(
+                conversationId,
+                content,
+                message.id,
+                channel,
+              );
+            }
+
+            if (!closed) {
+              // The runtime treats a stream that ends without a terminal
+              // chunk as a failure, so one is always sent.
+              if (!mapper.finished) {
+                controller.enqueue({
+                  type: 'finish',
+                  messageId: mapper.messageId,
+                  finishReason: 'stop',
+                });
+              }
+              controller.close();
+              closed = true;
+            }
+
+            options.onRunComplete?.();
+          } catch (error) {
+            closed = true;
+            controller.error(error);
+          }
+        },
+
+        cancel() {
+          closed = true;
+          void cancelRun(conversationId);
+        },
+      });
+
+      signal.addEventListener(
+        'abort',
+        () => {
+          closed = true;
+          void cancelRun(conversationId);
+        },
+        { once: true },
+      );
+
+      return stream;
+    },
+  };
+}
