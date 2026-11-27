@@ -102,14 +102,64 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Fork from the first user turn: the new turn becomes a sibling of the
-    // agent's reply, and the new branch keeps the turn it forked from.
-    let fork_from = detail
+    // The first turn of a conversation has nothing above it to share, so
+    // there is no branch to make from it.
+    let first_user_turn = detail
         .path
         .iter()
         .find(|turn| turn.role == "user")
         .map(|turn| turn.id.clone())
         .expect("the conversation has a user turn");
+
+    println!("\n\n--- forking the first turn ---");
+
+    match state
+        .server
+        .post_fork(
+            &conversation.id,
+            &first_user_turn,
+            "not this one",
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+    {
+        Ok(_) => anyhow::bail!("forking the first turn was accepted"),
+        Err(error) => println!("forking the first turn: refused — {error}"),
+    }
+
+    // A second question, so that the first one has something above it.
+    println!("\n\n--- second message ---");
+
+    let second_sink: EventSink = Arc::new(|event| match event {
+        AgentEvent::TextDelta { text } => print!("{text}"),
+        AgentEvent::ToolCall { tool_name, .. } => eprintln!("[tool] {tool_name}"),
+        AgentEvent::Error { message } => eprintln!("[error] {message}"),
+        _ => {}
+    });
+
+    run_turn(
+        &state,
+        conversation.id.clone(),
+        None,
+        "And what is 2 minus 1?".to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        second_sink,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("second run failed: {error}"))?;
+
+    // Fork from the second user turn: the new turn takes its place, so it
+    // shares everything above it and the original turn and its reply leave
+    // the branch.
+    let after_second = state.server.get_conversation(&conversation.id).await?;
+
+    let fork_from = after_second
+        .path
+        .iter()
+        .filter(|turn| turn.role == "user")
+        .nth(1)
+        .map(|turn| turn.id.clone())
+        .expect("the conversation has a second user turn");
 
     println!("\n\n--- forking from {fork_from} ---");
 
@@ -123,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
     run_turn(
         &state,
         conversation.id.clone(),
-        Some(fork_from),
+        Some(fork_from.clone()),
         "Now do it the other way round: subtract 3 from 2.".to_string(),
         uuid::Uuid::new_v4().to_string(),
         fork_sink,
