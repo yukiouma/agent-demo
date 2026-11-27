@@ -32,3 +32,8 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 server = { path = "../server" }
+
+# The examples set the model's context window directly, so that a
+# conversation can be made to overflow it.
+[dev-dependencies]
+sqlx = { workspace = true }

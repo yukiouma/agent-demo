@@ -21,6 +21,7 @@ dependencies = [
  "serde",
  "serde_json",
  "server",
+ "sqlx",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

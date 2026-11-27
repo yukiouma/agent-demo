@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod client;
 pub mod commands;
+pub mod compact;
 pub mod config;
 pub mod dto;
 pub mod events;

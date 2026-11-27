@@ -11,6 +11,13 @@ pub enum AgentEvent {
     /// The agent's reply turn exists; every later event belongs to it.
     RunStarted { turn_id: String },
 
+    /// The branch is too long for the model's window, so the agent is being
+    /// given a summary of its older turns before the run starts.
+    ///
+    /// This is a note for the user rather than part of the conversation: the
+    /// summary itself is not a turn, and the turns it covers are unchanged.
+    Compacting,
+
     /// A text or reasoning block opened.
     BlockStarted { kind: String },
     TextDelta { text: String },

@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::dto::{
-    ConversationDetail, ConversationDto, InsertTurnRequest, ModelDto, TurnDto, UserDto,
+    ConversationDetail, ConversationDto, InsertTurnRequest, ModelDto, SummaryDto, TurnDto, UserDto,
 };
 
 /// The desktop app's client for the axum server.
@@ -261,6 +261,34 @@ impl ServerClient {
             &format!("/conversations/{conversation_id}/turns"),
             request,
             "save turn",
+        )
+        .await
+    }
+
+    /// Records the agent's account of the turns below a point on a branch.
+    ///
+    /// The turns are not touched: a summary is the agent's view of them, not
+    /// a replacement for them.
+    pub async fn post_summary(
+        &self,
+        conversation_id: &str,
+        upto_turn_id: &str,
+        text: &str,
+    ) -> anyhow::Result<SummaryDto> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            upto_turn_id: &'a str,
+            text: &'a str,
+        }
+
+        self.send_json(
+            Method::POST,
+            &format!("/conversations/{conversation_id}/summaries"),
+            &Body {
+                upto_turn_id,
+                text,
+            },
+            "save summary",
         )
         .await
     }

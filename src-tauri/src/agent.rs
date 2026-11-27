@@ -8,6 +8,7 @@ use rig::core::streaming::{Item, PartKind, StreamEvent};
 use rig::prelude::{AgentBuilder, MultiTurnStreamItem};
 use tokio_util::sync::CancellationToken;
 
+use crate::compact::MAX_TOKENS;
 use crate::config::Config;
 use crate::dto::{PartDto, PartPayload, TurnDto};
 use crate::events::AgentEvent;
@@ -40,6 +41,18 @@ pub type EventSink = std::sync::Arc<dyn Fn(AgentEvent) + Send + Sync>;
 pub struct RunOutcome {
     pub parts: Vec<PartPayload>,
     pub status: String,
+    /// What went wrong, when the run failed.
+    ///
+    /// The caller decides what to do about it: a failure because the
+    /// conversation no longer fits the model's window is worth another try,
+    /// and one that is not is worth showing the user.
+    pub error: Option<String>,
+    /// How many tokens the run's first request took, when the provider
+    /// reported it.
+    ///
+    /// This is the size of the branch as the model saw it, which is what the
+    /// next run's size is projected from.
+    pub input_tokens: Option<u64>,
 }
 
 /// Runs the agent for one turn, streaming events to the frontend and
@@ -56,6 +69,8 @@ pub async fn run_agent(
     cancel: CancellationToken,
 ) -> RunOutcome {
     let mut parts: Vec<PartPayload> = Vec::new();
+    let mut failure: Option<String> = None;
+    let mut input_tokens: Option<u64> = None;
 
     sink(AgentEvent::RunStarted {
         turn_id: turn_id.to_string(),
@@ -66,7 +81,7 @@ pub async fn run_agent(
     let agent = AgentBuilder::new(model)
         .name("agent-demo")
         .preamble(system_prompt.to_string())
-        .max_tokens(4096)
+        .max_tokens(MAX_TOKENS)
         .tool(CurrentTimestamp)
         .tool(Sum)
         .tool(Subtract)
@@ -178,14 +193,20 @@ pub async fn run_agent(
                     is_error: tool_result.is_error,
                 });
             }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => {}
+            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
+                // The first completion call is the request the branch was
+                // sent in, before the tool loop grew it. Its input is the
+                // size the next run's size is projected from.
+                input_tokens = response
+                    .completion_calls
+                    .first()
+                    .and_then(|call| call.usage.input_tokens);
+            }
             Ok(_) => {}
             Err(error) => {
                 status = "failed".to_string();
+                failure = Some(error.to_string());
                 parts.push(PartPayload::text("error", error.to_string()));
-                sink(AgentEvent::Error {
-                    message: error.to_string(),
-                });
                 break;
             }
         }
@@ -198,7 +219,12 @@ pub async fn run_agent(
         ));
     }
 
-    RunOutcome { parts, status }
+    RunOutcome {
+        parts,
+        status,
+        error: failure,
+        input_tokens,
+    }
 }
 
 /// Runs a nested agent to completion and collects its answer.

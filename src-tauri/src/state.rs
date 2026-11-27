@@ -14,6 +14,13 @@ pub struct AppState {
     pub tasks: TaskRegistry,
     /// One cancellation token per running conversation.
     runs: Mutex<HashMap<String, CancellationToken>>,
+    /// What each conversation's requests carry beyond their text.
+    ///
+    /// It is the tool schemas and the tokeniser's slack: neither is in the
+    /// messages, and the first measurement is the only way to know what they
+    /// cost. A conversation that has not run yet has no overhead, and its
+    /// first estimate is short by that much.
+    overheads: Mutex<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -23,7 +30,26 @@ impl AppState {
             server,
             tasks: TaskRegistry::default(),
             runs: Mutex::new(HashMap::new()),
+            overheads: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// What a conversation's requests carry beyond their text.
+    pub fn overhead(&self, conversation_id: &str) -> u64 {
+        self.overheads
+            .lock()
+            .expect("overheads poisoned")
+            .get(conversation_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Records what a conversation's requests carried beyond their text.
+    pub fn set_overhead(&self, conversation_id: &str, overhead: u64) {
+        self.overheads
+            .lock()
+            .expect("overheads poisoned")
+            .insert(conversation_id.to_string(), overhead);
     }
 
     /// Registers a run and hands back the token that stops it.
