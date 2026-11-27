@@ -15,6 +15,26 @@ use crate::{
     AppState,
 };
 
+/// The system prompt a conversation holds when the caller gives none.
+///
+/// A blank prompt is not a state the domain has: it means "unset", and the
+/// default stands in for it. The same literal is the column default in
+/// `migrations/0002_default_system_prompt.sql`.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant";
+
+/// Resolves the system prompt a conversation holds.
+///
+/// A blank prompt resolves to the default rather than to an empty preamble.
+fn resolve_system_prompt(requested: &str) -> String {
+    let trimmed = requested.trim();
+
+    if trimmed.is_empty() {
+        DEFAULT_SYSTEM_PROMPT.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -86,16 +106,7 @@ async fn list_conversations(
     let mut conversations = Vec::with_capacity(rows.len());
     for row in rows {
         let preview = latest_text_preview(&state, row.current_leaf_turn_id.as_deref()).await?;
-        conversations.push(ConversationDto {
-            id: row.id,
-            title: row.title,
-            system_prompt: row.system_prompt,
-            model_id: row.model_id,
-            current_leaf_turn_id: row.current_leaf_turn_id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            preview,
-        });
+        conversations.push(conversation_dto(&row, preview));
     }
 
     Ok(Json(conversations))
@@ -118,7 +129,7 @@ async fn create_conversation(
     let title = request
         .title
         .unwrap_or_else(|| "New conversation".to_string());
-    let system_prompt = request.system_prompt.unwrap_or_default();
+    let system_prompt = resolve_system_prompt(request.system_prompt.as_deref().unwrap_or_default());
 
     sqlx::query(
         "INSERT INTO conversations (id, owner_id, title, system_prompt, model_id)
@@ -136,16 +147,7 @@ async fn create_conversation(
 
     Ok((
         StatusCode::CREATED,
-        Json(ConversationDto {
-            id: row.id,
-            title: row.title,
-            system_prompt: row.system_prompt,
-            model_id: row.model_id,
-            current_leaf_turn_id: row.current_leaf_turn_id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            preview: None,
-        }),
+        Json(conversation_dto(&row, None)),
     ))
 }
 
@@ -236,16 +238,7 @@ async fn get_conversation(
         .collect();
 
     Ok(Json(ConversationDetail {
-        conversation: ConversationDto {
-            id: row.id,
-            title: row.title,
-            system_prompt: row.system_prompt,
-            model_id: row.model_id,
-            current_leaf_turn_id: row.current_leaf_turn_id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            preview,
-        },
+        conversation: conversation_dto(&row, preview),
         turns,
         path,
     }))
@@ -263,6 +256,11 @@ async fn update_conversation(
         ensure_model_exists(&state, model_id).await?;
     }
 
+    // A prompt that is present but blank means "unset", not "no prompt": it
+    // resolves to the default. A prompt that is absent leaves the stored one
+    // alone.
+    let system_prompt = request.system_prompt.as_deref().map(resolve_system_prompt);
+
     sqlx::query(
         "UPDATE conversations
          SET title = COALESCE($2, title),
@@ -273,7 +271,7 @@ async fn update_conversation(
     )
     .bind(&id)
     .bind(request.title)
-    .bind(request.system_prompt)
+    .bind(system_prompt)
     .bind(request.model_id)
     .execute(&state.pool)
     .await?;
@@ -281,16 +279,7 @@ async fn update_conversation(
     let row = load_conversation(&state, &id, &user.id).await?;
     let preview = latest_text_preview(&state, row.current_leaf_turn_id.as_deref()).await?;
 
-    Ok(Json(ConversationDto {
-        id: row.id,
-        title: row.title,
-        system_prompt: row.system_prompt,
-        model_id: row.model_id,
-        current_leaf_turn_id: row.current_leaf_turn_id,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-        preview,
-    }))
+    Ok(Json(conversation_dto(&row, preview)))
 }
 
 /// Deletes a conversation and everything in it.
@@ -494,16 +483,7 @@ async fn switch_branch(
     let row = load_conversation(&state, &id, &user.id).await?;
     let preview = latest_text_preview(&state, row.current_leaf_turn_id.as_deref()).await?;
 
-    Ok(Json(ConversationDto {
-        id: row.id,
-        title: row.title,
-        system_prompt: row.system_prompt,
-        model_id: row.model_id,
-        current_leaf_turn_id: row.current_leaf_turn_id,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-        preview,
-    }))
+    Ok(Json(conversation_dto(&row, preview)))
 }
 
 /// Inserts a turn together with its parts, in one transaction. The desktop app
@@ -594,6 +574,23 @@ async fn insert_turn(
 
 // --- Helpers ----------------------------------------------------------------
 
+/// Builds the wire representation of a conversation.
+///
+/// Every read of a conversation goes through here, so the system prompt it
+/// reports is the one the conversation actually holds.
+fn conversation_dto(row: &ConversationRow, preview: Option<String>) -> ConversationDto {
+    ConversationDto {
+        id: row.id.clone(),
+        title: row.title.clone(),
+        system_prompt: resolve_system_prompt(&row.system_prompt),
+        model_id: row.model_id.clone(),
+        current_leaf_turn_id: row.current_leaf_turn_id.clone(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        preview,
+    }
+}
+
 async fn load_conversation(
     state: &AppState,
     id: &str,
@@ -609,7 +606,15 @@ async fn load_conversation(
     .fetch_optional(&state.pool)
     .await?;
 
-    row.ok_or_else(|| ApiError::NotFound("conversation not found".to_string()))
+    let mut row =
+        row.ok_or_else(|| ApiError::NotFound("conversation not found".to_string()))?;
+
+    // Turns snapshot the prompt they were made with, so the snapshot has to be
+    // the resolved one rather than a blank left over from before the default
+    // existed.
+    row.system_prompt = resolve_system_prompt(&row.system_prompt);
+
+    Ok(row)
 }
 
 /// The role of a turn, if it belongs to the conversation.
