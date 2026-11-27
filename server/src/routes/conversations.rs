@@ -427,14 +427,21 @@ async fn create_fork(
         ));
     }
 
-    // The fork hangs off the same parent as the turn it forks from. Every turn
-    // has a parent now — the conversation's system turn is the root — so
-    // there is always something above to share.
+    // The fork hangs off the same parent as the turn it forks from. The first
+    // message of a conversation hangs off the system turn, which is a setting
+    // rather than something shown in the transcript — so a fork of it would
+    // have a branch point the user cannot see, and no way back.
     let Some(parent_turn_id) = forked_from.1 else {
         return Err(ApiError::BadRequest(
             "a fork must hang off a turn with a parent".to_string(),
         ));
     };
+
+    if parent_turn_is_system(&state, &id, &parent_turn_id).await? {
+        return Err(ApiError::BadRequest(
+            "the first message of a conversation cannot be forked".to_string(),
+        ));
+    }
 
     let turn_id = request
         .turn_id
@@ -708,6 +715,22 @@ async fn turn_role_and_parent(
     .await?;
 
     Ok(turn)
+}
+
+/// Whether a turn is the conversation's system turn.
+async fn parent_turn_is_system(
+    state: &AppState,
+    conversation_id: &str,
+    turn_id: &str,
+) -> Result<bool, ApiError> {
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM turns WHERE id = $1 AND conversation_id = $2")
+            .bind(turn_id)
+            .bind(conversation_id)
+            .fetch_optional(&state.pool)
+            .await?;
+
+    Ok(role.as_deref() == Some("system"))
 }
 
 async fn ensure_turn_in_conversation(
