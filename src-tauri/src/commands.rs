@@ -197,10 +197,26 @@ pub async fn run_turn(
         .await
         .map_err(|error| error.to_string())?;
 
+    // The system prompt is the conversation's system turn. It is the
+    // preamble the model is given, not a message in its history.
+    let system_prompt = detail
+        .path
+        .iter()
+        .find(|turn| turn.role == "system")
+        .map(|turn| {
+            turn.parts
+                .iter()
+                .filter(|part| part.kind == "text")
+                .filter_map(|part| part.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .ok_or_else(|| "the conversation has no system turn".to_string())?;
+
     let history_turns: Vec<TurnDto> = detail
         .path
         .iter()
-        .filter(|turn| turn.id != user_turn.id)
+        .filter(|turn| turn.role != "system" && turn.id != user_turn.id)
         .cloned()
         .collect();
 
@@ -213,7 +229,7 @@ pub async fn run_turn(
         &state.config,
         &state.tasks,
         &agent_turn_id,
-        &user_turn.system_prompt,
+        &system_prompt,
         &user_turn.model_id,
         content,
         history,
@@ -234,7 +250,6 @@ pub async fn run_turn(
                 turn_id: agent_turn_id,
                 parent_turn_id: Some(user_turn.id),
                 role: "agent".to_string(),
-                system_prompt: user_turn.system_prompt,
                 model_id: user_turn.model_id,
                 parts: outcome.parts,
             },

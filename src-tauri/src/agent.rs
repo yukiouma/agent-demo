@@ -254,10 +254,16 @@ pub async fn run_subagent(
 /// single turn can expand into several rig messages: an assistant message
 /// carrying the text and the call, a user message carrying the result, and
 /// another assistant message for what came after.
+///
+/// The system turn is the preamble, not a message, so it is not replayed.
 pub fn to_rig_messages(turns: &[TurnDto]) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
 
     for turn in turns {
+        if turn.role == "system" {
+            continue;
+        }
+
         if turn.role == "user" {
             let text = turn
                 .parts
