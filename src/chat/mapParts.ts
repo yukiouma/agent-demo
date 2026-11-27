@@ -1,6 +1,6 @@
 import type { ChatMessagePart } from '@mui/x-chat/core';
 
-import type { Turn } from '../tauri/commands';
+import type { ConversationDetail, Turn } from '../tauri/commands';
 
 export interface ToolCallData {
   tool_call_id: string;
@@ -15,11 +15,20 @@ export interface ToolResultData {
   is_error: boolean;
 }
 
-/** The payload of the `data-branch` part, which renders the branch switcher. */
-export interface BranchData {
+/** One branch that starts at a turn. */
+export interface BranchOption {
   turnId: string;
-  options: Array<{ turnId: string; label: string; active: boolean }>;
+  label: string;
+  active: boolean;
 }
+
+/**
+ * The branches that start at each turn, keyed by that turn's id.
+ *
+ * Only turns that have more than one child are branch points; the rest are
+ * absent from the map.
+ */
+export type Branches = Record<string, BranchOption[]>;
 
 /**
  * Turns a stored turn into the message parts MUI renders.
@@ -27,10 +36,7 @@ export interface BranchData {
  * A tool call and its result are two rows in the database but one part in the
  * UI, so the result is folded into the call's part.
  */
-export function toMessageParts(
-  turn: Turn,
-  branch?: BranchData,
-): ChatMessagePart[] {
+export function toMessageParts(turn: Turn): ChatMessagePart[] {
   const parts: ChatMessagePart[] = [];
   const toolParts = new Map<
     string,
@@ -108,14 +114,75 @@ export function toMessageParts(
     }
   }
 
-  if (branch && branch.options.length > 1) {
-    parts.push({ type: 'data-branch', data: branch });
-  }
-
   return parts;
 }
 
 /** The turns that hang off a given turn. */
 export function childrenOf(turns: Turn[], turnId: string): Turn[] {
   return turns.filter((turn) => turn.parent_turn_id === turnId);
+}
+
+/**
+ * The branches hanging off each turn of the active path.
+ *
+ * A turn with more than one child is a branch point: the children are the
+ * sibling branches that start there, and the one on the active path is the
+ * branch the user is looking at.
+ *
+ * Each branch is identified by its leaf, not by the turn it starts at: a fork
+ * that has been answered ends at the agent's reply, and switching to the
+ * branch should show the whole of it.
+ */
+export function buildBranches(detail: ConversationDetail): Branches {
+  const pathIds = new Set(detail.path.map((turn) => turn.id));
+  const branches: Branches = {};
+
+  for (const turn of detail.path) {
+    const children = childrenOf(detail.turns, turn.id);
+
+    if (children.length > 1) {
+      branches[turn.id] = children.map((child) => ({
+        turnId: leafOf(detail.turns, child.id),
+        label: describe(child),
+        active: pathIds.has(child.id),
+      }));
+    }
+  }
+
+  return branches;
+}
+
+/**
+ * The leaf of a branch: the last turn in the chain that starts at `turnId`.
+ *
+ * The walk stops at a branch point rather than picking one of its branches,
+ * because choosing between them is the user's call and not ours.
+ */
+export function leafOf(turns: Turn[], turnId: string): string {
+  let current = turnId;
+
+  // The walk is bounded by the number of turns: a cycle in the parent
+  // pointers would otherwise loop forever.
+  for (let step = 0; step <= turns.length; step += 1) {
+    const children = childrenOf(turns, current);
+
+    if (children.length !== 1) {
+      return current;
+    }
+
+    current = children[0].id;
+  }
+
+  return current;
+}
+
+/** A short label for a branch. */
+function describe(turn: Turn): string {
+  const text = turn.parts.find((part) => part.kind === 'text')?.text;
+
+  if (text) {
+    return text.length > 28 ? `${text.slice(0, 28)}…` : text;
+  }
+
+  return turn.role === 'user' ? 'your message' : "the agent's reply";
 }
