@@ -33,12 +33,13 @@ import type {
 import { createAdapter } from './adapter';
 import { buildBranches, toMessageParts } from './mapParts';
 import type { Branches } from './mapParts';
-import { branchUpTo, forConversation, unsavedTurns } from './transcript';
+import { branchAbove, forConversation, unsavedTurns } from './transcript';
 import {
   BranchSwitcher,
   ChatActionsProvider,
   StepDivider,
 } from './renderers';
+import { SendOrStopButton } from './SendButton';
 
 const agentUser = { id: 'agent', displayName: 'Agent', role: 'assistant' as const };
 const youUser = { id: 'you', displayName: 'You', role: 'user' as const };
@@ -71,13 +72,13 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   // The turn being sent and the reply being streamed: the turns the server
   // has not seen yet.
   const [live, setLive] = React.useState<ChatMessage[]>([]);
-  const [forkParent, setForkParent] = React.useState<string | undefined>(undefined);
+  const [forkFrom, setForkParent] = React.useState<string | undefined>(undefined);
   const [confirmingDelete, setConfirmingDelete] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
   // The adapter is created once; it reads the current state through refs.
   const activeIdRef = React.useRef(activeId);
-  const forkParentRef = React.useRef(forkParent);
+  const forkFromRef = React.useRef(forkFrom);
   // The turns the server has told us about. The ones it has not seen yet are
   // the turn being sent and the reply being streamed; the ones it knows
   // about but that are not on the active branch belong to a branch that was
@@ -85,7 +86,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   const knownTurnIds = React.useRef<Set<string>>(new Set());
   const pathRef = React.useRef(path);
   activeIdRef.current = activeId;
-  forkParentRef.current = forkParent;
+  forkFromRef.current = forkFrom;
   pathRef.current = path;
 
   const reloadConversations = React.useCallback(async () => {
@@ -154,19 +155,19 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   }, []);
 
   /**
-   * A fork abandons the branch the turns on screen belong to.
+   * A fork takes the place of the turn it forks from.
    *
-   * The turns after the fork point leave the transcript as the fork is sent,
+   * The forked turn and its reply leave the transcript as the fork is sent,
    * so the transcript shows one branch from the moment the new one starts
    * rather than flickering between two.
    */
   const handleSendStart = React.useCallback(
-    (forkParent: string | undefined) => {
-      if (!forkParent) {
+    (forkFrom: string | undefined) => {
+      if (!forkFrom) {
         return;
       }
 
-      setPath(branchUpTo(pathRef.current, forkParent));
+      setPath(branchAbove(pathRef.current, forkFrom));
     },
     [],
   );
@@ -175,10 +176,10 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     () =>
       createAdapter({
         getConversationId: () => activeIdRef.current,
-        getForkParent: () => forkParentRef.current,
+        getForkFrom: () => forkFromRef.current,
         onSendStart: handleSendStart,
         onRunComplete: () => {
-          forkParentRef.current = undefined;
+          forkFromRef.current = undefined;
           setForkParent(undefined);
           void (async () => {
             await reloadConversations();
@@ -199,7 +200,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
       }
       setError(null);
       setConfirmingDelete(false);
-      forkParentRef.current = undefined;
+      forkFromRef.current = undefined;
       setForkParent(undefined);
       setActiveId(id);
       try {
@@ -232,7 +233,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
       }
       // Switching branches and forking are two different intentions; arming
       // one must not leave the other pending.
-      forkParentRef.current = undefined;
+      forkFromRef.current = undefined;
       setForkParent(undefined);
       try {
         await switchBranch(id, turnId);
@@ -247,8 +248,8 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
 
   /** Arms a fork from a turn, or disarms the one that is already armed. */
   const handleFork = React.useCallback((turnId: string) => {
-    const next = forkParentRef.current === turnId ? undefined : turnId;
-    forkParentRef.current = next;
+    const next = forkFromRef.current === turnId ? undefined : turnId;
+    forkFromRef.current = next;
     setForkParent(next);
   }, []);
 
@@ -312,25 +313,33 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
    * The actions under each message bubble.
    *
    * A fork can only start from something the user said, so it appears on a
-   * user turn. The branches are not here: they are shown on the branch point
-   * itself, where they are always on screen.
+   * user turn — and only on one that has something above it, because the
+   * first turn of a conversation has nothing to share. The branches are not
+   * here: they are shown on the branch point itself, where they are always
+   * on screen.
    */
   const messageActions = React.useCallback(
     (context: ChatMessageActionsResolveContext) => {
       const extraActions: ChatMessageExtraAction[] = [];
 
       if (context.role === 'user') {
-        extraActions.push({
-          id: 'fork',
-          label: forkParent === context.messageId ? 'Forking here' : 'Fork',
-          icon: <CallSplitIcon />,
-          onClick: () => handleFork(context.messageId),
-        });
+        const turn = pathRef.current.find(
+          (candidate) => candidate.id === context.messageId,
+        );
+
+        if (turn?.parent_turn_id) {
+          extraActions.push({
+            id: 'fork',
+            label: forkFrom === context.messageId ? 'Forking here' : 'Fork',
+            icon: <CallSplitIcon />,
+            onClick: () => handleFork(context.messageId),
+          });
+        }
       }
 
       return { extraActions };
     },
-    [forkParent, handleFork],
+    [forkFrom, handleFork],
   );
 
   const chatConversations: ChatConversation[] = conversations.map((conversation) => ({
@@ -378,17 +387,23 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
             'step-start': StepDivider,
             'data-branch': BranchSwitcher,
           }}
+          slots={{
+            // MUI disables the send button while the agent is streaming and
+            // offers no way to stop it, so the button stops the agent
+            // instead.
+            composerSendButton: SendOrStopButton,
+          }}
           slotProps={{
             messageActions,
             // The pending fork is announced under the composer, where the next
             // message is typed, rather than in a panel away from it.
             composerHelperText: {
-              children: forkParent ? (
+              children: forkFrom ? (
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                   <Typography variant="caption" color="text.secondary">
                     The next message starts a new branch.
                   </Typography>
-                  <Button size="small" onClick={() => handleFork(forkParent)}>
+                  <Button size="small" onClick={() => handleFork(forkFrom)}>
                     Cancel
                   </Button>
                 </Box>

@@ -108,14 +108,14 @@ export const sendMessage = (
 
 export const forkMessage = (
   conversationId: string,
-  parentTurnId: string,
+  forkFromTurnId: string,
   content: string,
   userMessageId: string,
   onEvent: Channel<AgentEvent>,
 ) =>
   invoke<void>('fork_message', {
     conversationId,
-    parentTurnId,
+    forkFromTurnId,
     content,
     userMessageId,
     onEvent,

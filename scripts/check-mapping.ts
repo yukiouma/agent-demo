@@ -11,7 +11,7 @@
 import { ChunkMapper } from '../src/chat/mapEvents';
 import { buildBranches, toMessageParts } from '../src/chat/mapParts';
 import type { BranchData } from '../src/chat/mapParts';
-import { branchUpTo, forConversation, unsavedTurns } from '../src/chat/transcript';
+import { branchAbove, forConversation, unsavedTurns } from '../src/chat/transcript';
 import type { AgentEvent } from '../src/tauri/events';
 import type { ConversationDetail, Turn } from '../src/tauri/commands';
 import type { ChatMessage } from '@mui/x-chat/core';
@@ -265,15 +265,21 @@ check(
 console.log('\nthe transcript shows one branch');
 
 check(
-  'a fork leaves the branch up to the turn it forks from',
-  branchUpTo([u1, u2, a2], 'u1').map((turn) => turn.id).join() === 'u1',
-  branchUpTo([u1, u2, a2], 'u1'),
+  'a fork takes the place of the turn it forks from',
+  branchAbove([u1, u2, a2], 'u2').map((turn) => turn.id).join() === 'u1',
+  branchAbove([u1, u2, a2], 'u2'),
 );
 
 check(
   'a fork further down leaves the turns above it',
-  branchUpTo([u1, u2, a2], 'u2').map((turn) => turn.id).join() === 'u1,u2',
-  branchUpTo([u1, u2, a2], 'u2'),
+  branchAbove([u1, u2, a2], 'a2').map((turn) => turn.id).join() === 'u1,u2',
+  branchAbove([u1, u2, a2], 'a2'),
+);
+
+check(
+  'forking the first turn leaves nothing behind it',
+  branchAbove([u1, u2, a2], 'u1').length === 0,
+  branchAbove([u1, u2, a2], 'u1'),
 );
 
 const known = new Set([u1.id, a1.id, u2.id, a2.id]);

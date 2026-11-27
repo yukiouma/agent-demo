@@ -3,15 +3,16 @@ import type { ChatMessage } from '@mui/x-chat/core';
 import type { Turn } from '../tauri/commands';
 
 /**
- * The turns of a branch, up to and including the given turn.
+ * The turns of a branch above the given turn.
  *
- * A fork abandons the branch that runs on from the turn it forks from, so
- * this is the branch that is left when the fork is sent.
+ * A fork takes the place of the turn it forks from: the new turn is that
+ * turn's sibling, so the branch that is left is the one that runs up to the
+ * turn above it. The forked turn and its reply leave the branch.
  */
-export function branchUpTo(path: Turn[], turnId: string): Turn[] {
+export function branchAbove(path: Turn[], turnId: string): Turn[] {
   const index = path.findIndex((turn) => turn.id === turnId);
 
-  return index === -1 ? path : path.slice(0, index + 1);
+  return index === -1 ? path : path.slice(0, index);
 }
 
 /**

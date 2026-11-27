@@ -12,15 +12,15 @@ import { ChunkMapper } from './mapEvents';
 export interface AdapterOptions {
   /** The conversation the message belongs to. */
   getConversationId: () => string | undefined;
-  /** When set, the message starts a new branch from this turn. */
-  getForkParent?: () => string | undefined;
+  /** When set, the message takes the place of this turn, starting a branch. */
+  getForkFrom?: () => string | undefined;
   /**
    * Called when a message is sent, before the run starts.
    *
-   * The parent turn is the one the message branches from, or undefined when
+   * The turn is the one the message takes the place of, or undefined when
    * the message continues the active branch.
    */
-  onSendStart?: (forkParent: string | undefined) => void;
+  onSendStart?: (forkFrom: string | undefined) => void;
   /** Called once the run has finished and the turn has been saved. */
   onRunComplete?: () => void;
 }
@@ -51,13 +51,13 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
         throw new Error('No conversation is selected.');
       }
 
-      const forkParent = options.getForkParent?.();
+      const forkFrom = options.getForkFrom?.();
       let closed = false;
 
       // The branch the turns on screen belong to is abandoned the moment a
       // fork is sent, so the transcript has to hear about it before the run
       // starts rather than after it finishes.
-      options.onSendStart?.(forkParent);
+      options.onSendStart?.(forkFrom);
 
       const stream = new ReadableStream<ChatMessageChunk>({
         async start(controller) {
@@ -80,10 +80,10 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
           };
 
           try {
-            if (forkParent) {
+            if (forkFrom) {
               await forkMessage(
                 conversationId,
-                forkParent,
+                forkFrom,
                 content,
                 message.id,
                 channel,
@@ -110,11 +110,13 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
               controller.close();
               closed = true;
             }
-
-            options.onRunComplete?.();
           } catch (error) {
             closed = true;
             controller.error(error);
+          } finally {
+            // The turn is saved whether the run finished, failed or was
+            // stopped, so the transcript is re-read either way.
+            options.onRunComplete?.();
           }
         },
 
