@@ -89,7 +89,9 @@ A conversation holds a tree of turns. A turn is either one user input or one com
 
 Forking a user turn starts a second branch from it. The new turn hangs off the forked turn, so both branches share it and everything above it, and the conversation keeps one identity. The conversation stores which branch is active; the app shows a switcher on any turn with more than one child. See [adr/0001](docs/adr/0001-fork-branches-within-a-conversation.md).
 
-Turns are append-only. Nothing edits or deletes them — a failed or cancelled run still records whatever the agent produced, with an error part saying what happened.
+Turns are append-only. Nothing edits or deletes them — a failed or cancelled run still records whatever the agent produced, with an error part saying what happened. A whole conversation can be deleted, and its turns go with it, but no turn is ever removed on its own.
+
+Every conversation holds a system prompt. A request that gives none, or gives a blank one, gets the default — `You are a helpful assistant`.
 
 ## Checking it works
 

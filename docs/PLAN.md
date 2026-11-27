@@ -43,6 +43,8 @@ The LLM is Ollama, reached through its Anthropic-compatible `POST /v1/messages` 
 
 Single migration, `server/migrations/0001_init.sql`, applied by `sqlx::migrate!` at startup. The migration creates **tables only** — the `agent_demo` database already exists and is used as-is; nothing in the server creates or drops a database.
 
+A second migration, `server/migrations/0002_default_system_prompt.sql`, gives every conversation a system prompt: it sets the column default and backfills the conversations that hold a blank one. The turns keep the snapshot they were made with — those turns really were run without a prompt.
+
 ```sql
 CREATE TABLE users (
     id          TEXT PRIMARY KEY,
@@ -61,7 +63,7 @@ CREATE TABLE conversations (
     id                  TEXT PRIMARY KEY,
     owner_id            TEXT NOT NULL REFERENCES users(id),
     title               TEXT NOT NULL DEFAULT 'New conversation',
-    system_prompt       TEXT NOT NULL DEFAULT '',
+    system_prompt       TEXT NOT NULL DEFAULT 'You are a helpful assistant',
     model_id            TEXT NOT NULL REFERENCES models(id),
     current_leaf_turn_id TEXT,               -- active branch pointer (FK added below)
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -123,6 +125,7 @@ server/src/
                   POST /conversations
                   GET  /conversations/:id            → settings + full turn tree
                   PATCH /conversations/:id           → title / system_prompt / model_id
+                  DELETE /conversations/:id          → delete the conversation
                   POST /conversations/:id/messages   → create user turn
                   POST /conversations/:id/fork       → create user turn on a chosen parent
                   POST /conversations/:id/branch     → set active leaf
@@ -130,7 +133,9 @@ server/src/
 
 **Auth.** `Authorization: Basic base64(user:pass)`. An extractor decodes it, looks the user up, and compares the password in plain text. Every route except `POST /auth/login` requires it. The frontend never sees this header — Tauri holds the credential and attaches it.
 
-**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` creates a user turn parented on the requested `parent_turn_id` and advances the pointer to it — this is the fork, and it is the only way a second branch comes into existence. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
+**Deleting a conversation.** `DELETE /conversations/:id` removes the conversation; the turns and their parts go with it, by the schema's cascades. The active-branch pointer is cleared first, so the cascade does not have to reason about the foreign key that references it. The desktop app stops a run in flight before it deletes: the run's reply would have nowhere to go.
+
+**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` creates a user turn parented on the requested `parent_turn_id` and advances the pointer to it — this is the fork, and it is the only way a second branch comes into existence. The parent must be a **user** turn: a fork is a second branch from something the user said. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
 
 **Reading a conversation.** `GET /conversations/:id` returns the conversation plus every turn and its parts. The client reconstructs the active path locally by walking up from `current_leaf_turn_id`; the server returns the whole tree so the branch switcher can show what else exists.
 
@@ -170,6 +175,8 @@ model.wire = model.wire.clone().with_default_max_tokens(4096);
 ### 4.2 The agent
 
 `AgentBuilder::new(model).preamble(system_prompt).max_tokens(4096).tool(…)` for each tool, built per run so the system prompt and model come from the conversation. `agent.prompt(user_text).history(previous).max_turns(N).stream()` yields `MultiTurnStreamItem`, which is already `Serialize`.
+
+**The system prompt** comes from the conversation, and a conversation always has one. A request that gives no prompt, or gives a blank one, resolves to the default — `DEFAULT_SYSTEM_PROMPT` in the server's conversations route. There is no "no preamble" state: a blank prompt means "unset", not "none". The prompt a turn was made with is snapshotted onto that turn, so editing the conversation's prompt affects only the turns made after the edit.
 
 ### 4.3 Rebuilding history
 
@@ -240,9 +247,10 @@ list_conversations()                       → ConversationDto[]
 create_conversation(title?, system_prompt?, model_id?) → ConversationDto
 get_conversation(id)                       → { conversation, turns }
 update_conversation(id, patch)             → ConversationDto
+delete_conversation(id)                    → ()
+switch_branch(conversation_id, leaf_turn_id) → ()
 send_message(conversation_id, content, user_message_id, on_event: Channel<AgentEvent>) → ()
 fork_message(conversation_id, parent_turn_id, content, user_message_id, on_event) → ()
-switch_branch(conversation_id, leaf_turn_id) → ()
 cancel_run(conversation_id)                → ()
 ```
 
@@ -305,6 +313,19 @@ Tool-call parts are emitted with `dynamic: true`, which is what makes MUI create
 
 One entry per conversation. The preview text is derived from the last turn's text parts and written into `subtitle`; MUI ships no helper for this, so we write one.
 
+### 5.5 Forking and branches
+
+The fork and the branch switcher are **actions on a message**, not parts of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message.
+
+- **Fork** appears on a user turn — a fork starts from something the user said. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
+- **Branches (N)** appears on a turn with more than one child, and opens a menu of the sibling branches with the active one marked. Switching branches moves the active leaf; it creates nothing.
+
+Both live in the actions bar MUI draws under the bubble, so they do not crowd the bubble itself.
+
+### 5.6 Deleting a conversation
+
+The **Delete conversation** button lives in the settings panel, next to the title, model and system prompt, and acts on the active conversation. It is confirmed inline with MUI's `ChatConfirmation`, because the delete cannot be undone. After a delete the app selects the next conversation, or shows an empty state if there is none left.
+
 ---
 
 ## 6. `.env`
@@ -357,7 +378,7 @@ depends on, so both processes read the file the same way.
 ## 9. Out of scope
 
 - Real Anthropic API support (deliberately, per [adr/0002](adr/0002-ollama-serves-the-anthropic-messages-api.md)).
-- Editing or deleting turns.
+- Editing or deleting individual turns. A conversation can be deleted, and its turns go with it, but no turn is ever removed on its own.
 - Tool approval UI — every tool runs automatically, per the draft.
 - Persisted background tasks.
 - Multiple users beyond the seeded `demo` account.
