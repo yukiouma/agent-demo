@@ -17,7 +17,7 @@ An ordered component of an agent turn — reasoning, text, a tool call, or a too
 _Avoid_: Chunk, Block, Segment
 
 **Fork**:
-Starting a second branch from a user turn, so the original and the new branch share everything up to that turn.
+Starting a second branch that takes the place of a user turn, so the two share everything above it.
 _Avoid_: Branch, Clone, Copy, Edit
 
 **Branch**:

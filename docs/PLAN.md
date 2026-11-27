@@ -135,7 +135,7 @@ server/src/
 
 **Deleting a conversation.** `DELETE /conversations/:id` removes the conversation; the turns and their parts go with it, by the schema's cascades. The active-branch pointer is cleared first, so the cascade does not have to reason about the foreign key that references it. The desktop app stops a run in flight before it deletes: the run's reply would have nowhere to go.
 
-**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` creates a user turn parented on the requested `parent_turn_id` and advances the pointer to it — this is the fork, and it is the only way a second branch comes into existence. The parent must be a **user** turn: a fork is a second branch from something the user said. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
+**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` takes the turn it forks from and creates a user turn as that turn's **sibling** — it takes the turn's place, sharing everything above it — and advances the pointer to the new turn. This is the fork, and it is the only way a second branch comes into existence. The turn being forked must be a **user** turn, and it must have a parent: the first turn of a conversation has nothing above it to share, so it cannot be forked. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
 
 **Reading a conversation.** `GET /conversations/:id` returns the conversation plus every turn and its parts. The client reconstructs the active path locally by walking up from `current_leaf_turn_id`; the server returns the whole tree so the branch switcher can show what else exists.
 
@@ -250,7 +250,7 @@ update_conversation(id, patch)             → ConversationDto
 delete_conversation(id)                    → ()
 switch_branch(conversation_id, leaf_turn_id) → ()
 send_message(conversation_id, content, user_message_id, on_event: Channel<AgentEvent>) → ()
-fork_message(conversation_id, parent_turn_id, content, user_message_id, on_event) → ()
+fork_message(conversation_id, fork_from_turn_id, content, user_message_id, on_event) → ()
 cancel_run(conversation_id)                → ()
 ```
 
@@ -315,17 +315,25 @@ One entry per conversation. The preview text is derived from the last turn's tex
 
 ### 5.5 Forking and branches
 
-**Fork** is an action on a message, not a part of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message. It appears on a user turn — a fork starts from something the user said. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
+**Fork** is an action on a message, not a part of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message. It appears on a user turn — a fork starts from something the user said — and only on one that has a parent, because the first turn of a conversation has nothing above it to share. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
 
 **The branch switcher** is the other half. A turn with more than one child is a branch point, and it carries a `data-branch` part that renders a chip counting the branches — "2 / 3" — with a menu of the branches behind it. The chip is always on screen rather than hidden behind a hover: it is the only way back to the branch the user left, and a branch that cannot be seen cannot be returned to. When the user is not on the first branch the chip is filled rather than outlined, so it is visible that the transcript is showing a side branch.
+
+A fork replaces the turn it forks from, so the branch point is the agent turn *above* the forked one, not the forked turn itself.
 
 ### 5.6 One branch on screen
 
 **The transcript is the server's branch, not the runtime's message list.** MUI's runtime keeps a list of its own — whatever was on screen, plus whatever is being sent now — and it does not know that a fork abandoned the branch the turns came from. So the transcript is built from two pieces: the branch the server says is active, and the turns the server has not seen yet (the one being sent and the reply being streamed). The runtime's list is only mined for those unsaved turns; everything in it that the server knows about is either already on the branch or belongs to a branch that was left behind.
 
-A fork abandons its branch the moment it is sent, so the turns after the fork point leave the transcript as the fork goes out, rather than after the agent has finished answering.
+A fork abandons its branch the moment it is sent, so the forked turn and its reply leave the transcript as the fork goes out, rather than after the agent has finished answering.
 
-### 5.7 Deleting a conversation
+### 5.7 Stopping the agent
+
+**The composer's send button becomes a stop button while the agent is responding.** MUI disables the send button while the agent is streaming and ships no way to stop it, so the app replaces `slots.composerSendButton` with a button that stops the run instead. Stopping cancels the run on the desktop app; whatever the agent had produced is kept, and the turn says it was stopped rather than that it failed.
+
+Cancellation is observed between the model's output, so a tool that is already running finishes first — `check_task` waits up to about two seconds, and `spawn_subagent` runs a whole nested agent.
+
+### 5.8 Deleting a conversation
 
 The **Delete conversation** button lives in the settings panel, next to the title, model and system prompt, and acts on the active conversation. It is confirmed inline with MUI's `ChatConfirmation`, because the delete cannot be undone. After a delete the app selects the next conversation, or shows an empty state if there is none left.
 
@@ -370,7 +378,7 @@ depends on, so both processes read the file the same way.
 ## 8. Known constraints
 
 - **Ollama ignores authentication.** The token in `.env` is inert; the app will work with any value.
-- **The provider tolerates consecutive same-role messages.** Replaying tool history produces `assistant → user(tool_result) → assistant`, and two consecutive user messages can occur on a forked path. Verified against Ollama's Anthropic-compatible endpoint (HTTP 200). A move to the real Anthropic API would require merging same-role messages when building the prompt.
+- **The provider tolerates consecutive same-role messages.** Replaying tool history produces `assistant → user(tool_result) → assistant`. Verified against Ollama's Anthropic-compatible endpoint (HTTP 200). A move to the real Anthropic API would require merging same-role messages when building the prompt. A forked path does not add to this: a fork replaces the turn it forks from, so the model never sees the original question and its replacement one after another.
 - **Reasoning is not replayed to the model** — displayed only.
 - **Tasks do not survive quitting the app** ([adr/0004](adr/0004-background-tasks-run-in-the-desktop-app.md)); their results do, because they are persisted as parts of the turn.
 - **The model catalogue is hand-seeded**, not synced from Ollama's `/v1/models`. Adding a model is one row.
