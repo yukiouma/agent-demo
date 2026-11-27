@@ -7,7 +7,7 @@ import MenuItem from '@mui/material/MenuItem';
 import Typography from '@mui/material/Typography';
 import type { ChatPartRendererProps } from '@mui/x-chat/core';
 
-import type { BranchData } from './mapParts';
+import type { BranchData, SummaryData } from './mapParts';
 
 export interface ChatActions {
   /** Move the active branch to another turn. */
@@ -103,5 +103,38 @@ export function BranchSwitcher({ part }: ChatPartRendererProps) {
         ))}
       </Menu>
     </>
+  );
+}
+
+/**
+ * Marks where the agent's view of the conversation was shortened.
+ *
+ * The turns above were summarised for the agent: it is working from the
+ * summary rather than from them. The marker is on screen rather than hidden
+ * behind a hover, because a loss the user cannot see is a loss they cannot
+ * account for.
+ */
+export function SummaryMarker({ part }: ChatPartRendererProps) {
+  const data = (part as { data?: SummaryData }).data;
+
+  if (!data) {
+    return null;
+  }
+
+  return (
+    <Box
+      sx={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 1,
+        my: 1.5,
+      }}
+    >
+      <Box sx={{ flex: 1, height: 1, bgcolor: 'divider' }} />
+      <Typography variant="caption" color="text.secondary">
+        the turns above were summarised for the agent
+      </Typography>
+      <Box sx={{ flex: 1, height: 1, bgcolor: 'divider' }} />
+    </Box>
   );
 }

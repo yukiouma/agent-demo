@@ -27,6 +27,7 @@ import {
 import type {
   Conversation,
   Model,
+  Summary,
   Turn,
   User,
 } from '../tauri/commands';
@@ -44,6 +45,7 @@ import {
   BranchSwitcher,
   ChatActionsProvider,
   StepDivider,
+  SummaryMarker,
 } from './renderers';
 import { SendOrStopButton } from './SendButton';
 
@@ -59,6 +61,11 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   // The branch the server says is active, and the branches hanging off it.
   const [path, setPath] = React.useState<Turn[]>([]);
   const [branches, setBranches] = React.useState<Branches>({});
+  // The summaries that cover a prefix of the branch: the agent's account of
+  // the turns it is no longer sent.
+  const [summaries, setSummaries] = React.useState<Summary[]>([]);
+  // Whether the agent is being given a summary right now.
+  const [compacting, setCompacting] = React.useState(false);
   // The turn being sent and the reply being streamed: the turns the server
   // has not seen yet.
   const [live, setLive] = React.useState<ChatMessage[]>([]);
@@ -90,6 +97,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     knownTurnIds.current = new Set(detail.turns.map((turn) => turn.id));
     setBranches(buildBranches(detail));
     setPath(detail.path);
+    setSummaries(detail.summaries ?? []);
     setLive([]);
     return detail;
   }, []);
@@ -168,9 +176,11 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
         getConversationId: () => activeIdRef.current,
         getForkFrom: () => forkFromRef.current,
         onSendStart: handleSendStart,
+        onCompacting: () => setCompacting(true),
         onRunComplete: () => {
           forkFromRef.current = undefined;
           setForkParent(undefined);
+          setCompacting(false);
           void (async () => {
             await reloadConversations();
             const id = activeIdRef.current;
@@ -353,13 +363,16 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     (conversation) => conversation.id === activeId,
   );
 
+  // The model the conversation uses, and the window it gives the agent.
+  const activeModel = models.find((model) => model.id === active?.model_id);
+
   // The prompt is the conversation's system turn, which is the root of the
   // tree the transcript shows.
   const systemPrompt = systemPromptOf(path);
 
   const messages = React.useMemo(
-    () => [...buildMessages(path, branches), ...live],
-    [path, branches, live],
+    () => [...buildMessages(path, branches, summaries), ...live],
+    [path, branches, summaries, live],
   );
 
   const actions = React.useMemo(
@@ -387,6 +400,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
           partRenderers={{
             'step-start': StepDivider,
             'data-branch': BranchSwitcher,
+            'data-summary': SummaryMarker,
           }}
           slots={{
             // MUI disables the send button while the agent is streaming and
@@ -397,18 +411,33 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
           slotProps={{
             messageActions,
             // The pending fork is announced under the composer, where the next
-            // message is typed, rather than in a panel away from it.
+            // message is typed, rather than in a panel away from it. The
+            // compaction is announced there too: the summary takes a few
+            // seconds to write, and the silence would otherwise read as a
+            // hang.
             composerHelperText: {
-              children: forkFrom ? (
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  <Typography variant="caption" color="text.secondary">
-                    The next message starts a new branch.
-                  </Typography>
-                  <Button size="small" onClick={() => handleFork(forkFrom)}>
-                    Cancel
-                  </Button>
-                </Box>
-              ) : null,
+              children: (
+                <Stack spacing={0.5}>
+                  {compacting ? (
+                    <Typography variant="caption" color="text.secondary">
+                      Compacting the conversation — the agent is summarising
+                      the older turns so that they fit the model&apos;s context
+                      window.
+                    </Typography>
+                  ) : null}
+
+                  {forkFrom ? (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        The next message starts a new branch.
+                      </Typography>
+                      <Button size="small" onClick={() => handleFork(forkFrom)}>
+                        Cancel
+                      </Button>
+                    </Box>
+                  ) : null}
+                </Stack>
+              ),
             },
           }}
           sx={{
@@ -462,6 +491,11 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
               label="Model"
               size="small"
               value={active.model_id}
+              helperText={
+                activeModel?.context_window
+                  ? `It holds ${activeModel.context_window.toLocaleString()} tokens at once; a branch that no longer fits is compacted.`
+                  : 'The catalogue does not say how large this model’s window is, so the app assumes a conservative one.'
+              }
               onChange={(event) => {
                 void handleSettings({ model_id: event.target.value });
               }}

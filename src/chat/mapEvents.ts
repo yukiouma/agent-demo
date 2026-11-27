@@ -30,6 +30,13 @@ export class ChunkMapper {
   map(event: AgentEvent): ChatMessageChunk[] {
     switch (event.type) {
       case 'runStarted':
+        // A run that is retried after the branch was compacted announces
+        // itself again. The message it belongs to is already open, so there
+        // is nothing to start.
+        if (this.turnId === event.turn_id) {
+          return [];
+        }
+
         this.turnId = event.turn_id;
         return [{ type: 'start', messageId: event.turn_id }];
 

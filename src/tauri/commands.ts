@@ -10,6 +10,13 @@ export interface User {
 export interface Model {
   id: string;
   display_name: string;
+  /**
+   * How many tokens the model can hold at once — its prompt plus its answer.
+   *
+   * Null when the catalogue does not know, and the app then assumes a
+   * conservative window rather than none.
+   */
+  context_window: number | null;
 }
 
 export interface Conversation {
@@ -50,6 +57,26 @@ export interface ConversationDetail {
   turns: Turn[];
   /** The active branch's turns, oldest first. */
   path: Turn[];
+  /**
+   * The summaries that cover a prefix of the active branch.
+   *
+   * A summary is the agent's account of the turns below it, given to the
+   * agent in place of those turns when the branch no longer fits the model's
+   * context window. The turns themselves are unchanged.
+   */
+  summaries: Summary[];
+}
+
+/**
+ * The agent's account of the turns below a point on a branch.
+ */
+export interface Summary {
+  id: string;
+  conversation_id: string;
+  /** The last turn the summary covers. */
+  upto_turn_id: string;
+  text: string;
+  created_at: string;
 }
 
 export const login = (username: string, password: string) =>

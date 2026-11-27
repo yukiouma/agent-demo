@@ -1,6 +1,6 @@
 import type { ChatMessage, ChatMessagePart } from '@mui/x-chat/core';
 
-import type { ConversationDetail, Turn } from '../tauri/commands';
+import type { ConversationDetail, Summary, Turn } from '../tauri/commands';
 
 export const agentUser = {
   id: 'agent',
@@ -16,11 +16,17 @@ export const youUser = { id: 'you', displayName: 'You', role: 'user' as const };
  * The system turn is not a message: the prompt is a setting, and the
  * settings panel shows it. The transcript starts with what was said rather
  * than with how the agent was told to behave.
+ *
+ * The turn a summary covers through carries the marker that says so: the
+ * agent is working from the summary rather than from the turns above.
  */
 export function buildMessages(
   path: Turn[],
   branches: Branches,
+  summaries: Summary[] = [],
 ): ChatMessage[] {
+  const summarised = deepestSummary(path, summaries);
+
   return path
     .filter((turn) => turn.role !== 'system')
     .map((turn) => ({
@@ -30,8 +36,35 @@ export function buildMessages(
       status: 'sent' as const,
       createdAt: turn.created_at,
       author: turn.role === 'agent' ? agentUser : youUser,
-      parts: toMessageParts(turn, branches[turn.id]),
+      parts: toMessageParts(
+        turn,
+        branches[turn.id],
+        summarised?.upto_turn_id === turn.id ? summarised : undefined,
+      ),
     }));
+}
+
+/**
+ * The summary that covers the most of the branch.
+ *
+ * The summaries are cumulative — a later one continues an earlier one — so
+ * the deepest cut is the one that says the most about what the agent no
+ * longer sees.
+ */
+export function deepestSummary(
+  path: Turn[],
+  summaries: Summary[],
+): Summary | undefined {
+  const depth = new Map(path.map((turn, index) => [turn.id, index]));
+
+  return summaries
+    .filter((summary) => depth.has(summary.upto_turn_id))
+    .sort(
+      (a, b) =>
+        (depth.get(a.upto_turn_id) as number) -
+        (depth.get(b.upto_turn_id) as number),
+    )
+    .pop();
 }
 
 export interface ToolCallData {
@@ -69,17 +102,27 @@ export interface BranchData {
 }
 
 /**
+ * The payload of the `data-summary` part, which marks the turn a summary
+ * covers through.
+ */
+export interface SummaryData {
+  uptoTurnId: string;
+}
+
+/**
  * Turns a stored turn into the message parts MUI renders.
  *
  * A tool call and its result are two rows in the database but one part in the
  * UI, so the result is folded into the call's part.
  *
  * A turn that is a branch point also carries the part that switches between
- * its branches.
+ * its branches, and the turn a summary covers through carries the part that
+ * marks where the agent's view of the conversation was shortened.
  */
 export function toMessageParts(
   turn: Turn,
   branch?: BranchOption[],
+  summary?: Summary,
 ): ChatMessagePart[] {
   const parts: ChatMessagePart[] = [];
   const toolParts = new Map<
@@ -162,6 +205,13 @@ export function toMessageParts(
     parts.push({
       type: 'data-branch',
       data: { turnId: turn.id, options: branch } satisfies BranchData,
+    });
+  }
+
+  if (summary) {
+    parts.push({
+      type: 'data-summary',
+      data: { uptoTurnId: summary.upto_turn_id } satisfies SummaryData,
     });
   }
 

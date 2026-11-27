@@ -13,7 +13,7 @@ import { buildBranches, buildMessages, systemPromptOf, toMessageParts } from '..
 import type { BranchData } from '../src/chat/mapParts';
 import { branchAbove, forConversation, unsavedTurns } from '../src/chat/transcript';
 import type { AgentEvent } from '../src/tauri/events';
-import type { ConversationDetail, Turn } from '../src/tauri/commands';
+import type { ConversationDetail, Summary, Turn } from '../src/tauri/commands';
 import type { ChatMessage } from '@mui/x-chat/core';
 
 let failures = 0;
@@ -201,6 +201,7 @@ const forked: ConversationDetail = {
   },
   turns: [system, u1, a1, u2, a2],
   path: [system, u2, a2],
+  summaries: [],
 };
 
 const branches = buildBranches(forked);
@@ -263,6 +264,58 @@ check(
   'the transcript starts with what was said',
   messages[0]?.id === u2.id,
   messages.map((message) => message.id),
+);
+
+console.log('\nthe summary');
+
+const summary: Summary = {
+  id: 'sum-1',
+  conversation_id: 'c-1',
+  upto_turn_id: u2.id,
+  text: 'A summary of the earlier conversation.',
+  created_at: '2026-01-01T00:00:00.000Z',
+};
+
+const summarised = buildMessages(forked.path, branches, [summary]);
+
+const marker = summarised
+  .find((message) => message.id === u2.id)
+  ?.parts.find((part) => part.type === 'data-summary');
+
+check(
+  'the summary marks the turn it covers through',
+  marker !== undefined,
+  summarised.map((message) => message.id),
+);
+
+check(
+  'the marker names the turn the summary covers through',
+  (marker as { data?: { uptoTurnId?: string } })?.data?.uptoTurnId === u2.id,
+  marker,
+);
+
+check(
+  'a conversation without a summary carries no marker',
+  messages.every((message) =>
+    message.parts.every((part) => part.type !== 'data-summary'),
+  ),
+  messages.map((message) => message.id),
+);
+
+const twoSummaries = buildMessages(forked.path, branches, [
+  summary,
+  { ...summary, id: 'sum-2', upto_turn_id: a2.id },
+]);
+
+check(
+  'the deepest summary is the one that marks',
+  twoSummaries
+    .find((message) => message.id === a2.id)
+    ?.parts.some((part) => part.type === 'data-summary') === true &&
+    twoSummaries
+      .find((message) => message.id === u2.id)
+      ?.parts.some((part) => part.type === 'data-summary') === false,
+  twoSummaries.map((message) => message.id),
 );
 
 console.log('\nbranch points -> message parts');

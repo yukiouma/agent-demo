@@ -21,6 +21,13 @@ export interface AdapterOptions {
    * the message continues the active branch.
    */
   onSendStart?: (forkFrom: string | undefined) => void;
+  /**
+   * Called when the branch is too long for the model's window and the agent
+   * is being given a summary of its older turns.
+   *
+   * This is a note for the user rather than part of the conversation.
+   */
+  onCompacting?: () => void;
   /** Called once the run has finished and the turn has been saved. */
   onRunComplete?: () => void;
 }
@@ -66,6 +73,14 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
 
           channel.onmessage = (event) => {
             if (closed) {
+              return;
+            }
+
+            // The compaction notice is for the user, not for the message:
+            // the summary is not a turn, and the turns it covers are
+            // unchanged.
+            if (event.type === 'compacting') {
+              options.onCompacting?.();
               return;
             }
 
