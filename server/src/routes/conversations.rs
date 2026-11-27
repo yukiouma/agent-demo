@@ -23,7 +23,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/conversations/{id}",
-            get(get_conversation).patch(update_conversation),
+            get(get_conversation)
+                .patch(update_conversation)
+                .delete(delete_conversation),
         )
         .route("/conversations/{id}/messages", post(create_message))
         .route("/conversations/{id}/fork", post(create_fork))
@@ -291,6 +293,36 @@ async fn update_conversation(
     }))
 }
 
+/// Deletes a conversation and everything in it.
+///
+/// The turns and their parts go with it: the schema cascades from the
+/// conversation to the turns and from the turns to the parts. The
+/// active-branch pointer is cleared first, so that the cascade removes the
+/// turns without having to reason about the foreign key that references them.
+async fn delete_conversation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    user: AuthUser,
+) -> Result<StatusCode, ApiError> {
+    load_conversation(&state, &id, &user.id).await?;
+
+    let mut transaction = state.pool.begin().await?;
+
+    sqlx::query("UPDATE conversations SET current_leaf_turn_id = NULL WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *transaction)
+        .await?;
+
+    sqlx::query("DELETE FROM conversations WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *transaction)
+        .await?;
+
+    transaction.commit().await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Continues the active branch with a new user turn.
 async fn create_message(
     State(state): State<AppState>,
@@ -374,7 +406,21 @@ async fn create_fork(
 ) -> Result<Json<TurnDto>, ApiError> {
     let conversation = load_conversation(&state, &id, &user.id).await?;
 
-    ensure_turn_in_conversation(&state, &id, &request.parent_turn_id).await?;
+    // A fork starts from something the user said: the glossary defines it as
+    // "a second branch from a user turn".
+    match turn_role(&state, &id, &request.parent_turn_id).await? {
+        Some(role) if role == "user" => {}
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "a fork must start from a user turn".to_string(),
+            ));
+        }
+        None => {
+            return Err(ApiError::NotFound(
+                "turn not found in this conversation".to_string(),
+            ));
+        }
+    }
 
     let turn_id = request
         .turn_id
@@ -564,6 +610,23 @@ async fn load_conversation(
     .await?;
 
     row.ok_or_else(|| ApiError::NotFound("conversation not found".to_string()))
+}
+
+/// The role of a turn, if it belongs to the conversation.
+async fn turn_role(
+    state: &AppState,
+    conversation_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM turns WHERE id = $1 AND conversation_id = $2",
+    )
+    .bind(turn_id)
+    .bind(conversation_id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    Ok(role)
 }
 
 async fn ensure_turn_in_conversation(
