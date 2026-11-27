@@ -3,6 +3,7 @@ import CallSplitIcon from '@mui/icons-material/CallSplit';
 import DeleteOutlinedIcon from '@mui/icons-material/DeleteOutlined';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
+import CircularProgress from '@mui/material/CircularProgress';
 import Divider from '@mui/material/Divider';
 import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
@@ -31,7 +32,10 @@ import type {
   Turn,
   User,
 } from '../tauri/commands';
+import type { CompactionAttempt } from '../tauri/events';
 import { createAdapter } from './adapter';
+import type { CompactionNotice } from './adapter';
+import { ComposerNoticeProvider, ComposerToolbar } from './composer';
 import {
   agentUser,
   buildBranches,
@@ -44,7 +48,6 @@ import { branchAbove, forConversation, unsavedTurns } from './transcript';
 import {
   BranchSwitcher,
   ChatActionsProvider,
-  StepDivider,
   SummaryMarker,
 } from './renderers';
 import { SendOrStopButton } from './SendButton';
@@ -52,6 +55,18 @@ import { SendOrStopButton } from './SendButton';
 interface ChatViewProps {
   user: User;
   onLogout: () => void;
+}
+
+/**
+ * What to say while the agent's view of the branch is being shortened.
+ *
+ * The conversation is not shortened — it is the agent's view of it that is, so
+ * the notice says that rather than claiming the conversation was compacted.
+ */
+function compactionNotice(attempt: CompactionAttempt): string {
+  return attempt === 'retry'
+    ? 'The request was still too long — summarising more of the branch for the agent.'
+    : "Summarising the older turns for the agent — the branch no longer fits the model's context window.";
 }
 
 export default function ChatView({ user, onLogout }: ChatViewProps) {
@@ -64,8 +79,12 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   // The summaries that cover a prefix of the branch: the agent's account of
   // the turns it is no longer sent.
   const [summaries, setSummaries] = React.useState<Summary[]>([]);
-  // Whether the agent is being given a summary right now.
-  const [compacting, setCompacting] = React.useState(false);
+  // The agent's view of the branch being shortened right now, and the
+  // conversation it belongs to: the notice belongs to the conversation that
+  // is compacting, not to whichever one happens to be on screen.
+  const [compaction, setCompaction] = React.useState<CompactionNotice | null>(
+    null,
+  );
   // The turn being sent and the reply being streamed: the turns the server
   // has not seen yet.
   const [live, setLive] = React.useState<ChatMessage[]>([]);
@@ -170,17 +189,37 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     [],
   );
 
+  /**
+   * The compaction to announce, if this conversation is the one being
+   * compacted.
+   *
+   * A compaction belongs to the conversation it is happening in, so a notice
+   * for one conversation is never shown over another.
+   */
+  const compactionHere =
+    compaction && compaction.conversationId === activeId ? compaction : null;
+
   const adapter = React.useMemo(
     () =>
       createAdapter({
         getConversationId: () => activeIdRef.current,
         getForkFrom: () => forkFromRef.current,
         onSendStart: handleSendStart,
-        onCompacting: () => setCompacting(true),
-        onRunComplete: () => {
-          forkFromRef.current = undefined;
-          setForkParent(undefined);
-          setCompacting(false);
+        onCompactionStarted: (notice) => setCompaction(notice),
+        onCompactionFinished: (conversationId) =>
+          setCompaction((current) =>
+            current?.conversationId === conversationId ? null : current,
+          ),
+        onRunComplete: (conversationId) => {
+          setCompaction((current) =>
+            current?.conversationId === conversationId ? null : current,
+          );
+          // The fork that was armed is the one in the conversation that was
+          // written to, so a run finishing elsewhere does not disarm it.
+          if (conversationId === activeIdRef.current) {
+            forkFromRef.current = undefined;
+            setForkParent(undefined);
+          }
           void (async () => {
             await reloadConversations();
             const id = activeIdRef.current;
@@ -380,73 +419,93 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     [handleSwitchBranch],
   );
 
+  /**
+   * What the composer says while the app is working on the user's behalf.
+   *
+   * The pending fork is announced under the composer, where the next message
+   * is typed, rather than in a panel away from it. The compaction is
+   * announced there too: the summary takes a few seconds to write, and the
+   * silence would otherwise read as a hang.
+   */
+  const composerNotice = React.useMemo(() => {
+    const notices: React.ReactNode[] = [];
+
+    if (compactionHere) {
+      notices.push(
+        <Box
+          key="compaction"
+          sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}
+        >
+          <CircularProgress size={12} sx={{ flexShrink: 0 }} />
+          <Typography variant="caption" color="text.secondary" sx={{ minWidth: 0 }}>
+            {compactionNotice(compactionHere.attempt)}
+          </Typography>
+        </Box>,
+      );
+    }
+
+    if (forkFrom) {
+      notices.push(
+        <Box
+          key="fork"
+          sx={{ display: 'flex', alignItems: 'center', gap: 1 }}
+        >
+          <Typography variant="caption" color="text.secondary">
+            The next message starts a new branch.
+          </Typography>
+          <Button size="small" onClick={() => handleFork(forkFrom)}>
+            Cancel
+          </Button>
+        </Box>,
+      );
+    }
+
+    return notices.length > 0 ? <Stack spacing={0.5}>{notices}</Stack> : null;
+  }, [compactionHere, forkFrom, handleFork]);
+
   return (
     <Box sx={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
       <ChatActionsProvider value={actions}>
-        <ChatBox
-          adapter={adapter}
-          activeConversationId={activeId}
-          conversations={chatConversations}
-          messages={messages}
-          variant="compact"
-          features={{
-            conversationList: true,
-            attachments: false,
-            suggestions: false,
-            helperText: true,
-          }}
-          onActiveConversationChange={handleSelectConversation}
-          onMessagesChange={handleMessagesChange}
-          partRenderers={{
-            // 'step-start': StepDivider,
-            'data-branch': BranchSwitcher,
-            'data-summary': SummaryMarker,
-          }}
-          slots={{
-            // MUI disables the send button while the agent is streaming and
-            // offers no way to stop it, so the button stops the agent
-            // instead.
-            composerSendButton: SendOrStopButton,
-          }}
-          slotProps={{
-            messageActions,
-            // The pending fork is announced under the composer, where the next
-            // message is typed, rather than in a panel away from it. The
-            // compaction is announced there too: the summary takes a few
-            // seconds to write, and the silence would otherwise read as a
-            // hang.
-            composerHelperText: {
-              children: (
-                <Stack spacing={0.5}>
-                  {compacting ? (
-                    <Typography variant="caption" color="text.secondary">
-                      Compacting the conversation — the agent is summarising
-                      the older turns so that they fit the model&apos;s context
-                      window.
-                    </Typography>
-                  ) : null}
-
-                  {forkFrom ? (
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                      <Typography variant="caption" color="text.secondary">
-                        The next message starts a new branch.
-                      </Typography>
-                      <Button size="small" onClick={() => handleFork(forkFrom)}>
-                        Cancel
-                      </Button>
-                    </Box>
-                  ) : null}
-                </Stack>
-              ),
-            },
-          }}
-          sx={{
-            flex: 1,
-            minWidth: 0,
-            borderRight: 1,
-            borderColor: 'divider',
-          }}
-        />
+        <ComposerNoticeProvider value={composerNotice}>
+          <ChatBox
+            adapter={adapter}
+            activeConversationId={activeId}
+            conversations={chatConversations}
+            messages={messages}
+            variant="compact"
+            features={{
+              conversationList: true,
+              attachments: false,
+              suggestions: false,
+            }}
+            onActiveConversationChange={handleSelectConversation}
+            onMessagesChange={handleMessagesChange}
+            partRenderers={{
+              // 'step-start': StepDivider,
+              'data-branch': BranchSwitcher,
+              'data-summary': SummaryMarker,
+            }}
+            slots={{
+              // MUI disables the send button while the agent is streaming and
+              // offers no way to stop it, so the button stops the agent
+              // instead.
+              composerSendButton: SendOrStopButton,
+              // The compact composer does not render MUI's helper text slot
+              // at all, so the notice goes in the toolbar instead — the row
+              // under the input, which is rendered in every variant.
+              composerToolbar: ComposerToolbar,
+            }}
+            slotProps={{
+              messageActions,
+            }}
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              borderRight: 1,
+              borderColor: 'divider',
+            }}
+          />
+        </ComposerNoticeProvider>
       </ChatActionsProvider>
 
       <Box

@@ -6,8 +6,16 @@ import {
   forkMessage,
   sendMessage,
 } from '../tauri/commands';
-import type { AgentEvent } from '../tauri/events';
+import type { AgentEvent, CompactionAttempt } from '../tauri/events';
 import { ChunkMapper } from './mapEvents';
+
+/** A compaction in progress: the agent's view of a branch is being shortened. */
+export interface CompactionNotice {
+  /** The conversation whose agent's view is being shortened. */
+  conversationId: string;
+  /** Why the view is being shortened. */
+  attempt: CompactionAttempt;
+}
 
 export interface AdapterOptions {
   /** The conversation the message belongs to. */
@@ -22,14 +30,20 @@ export interface AdapterOptions {
    */
   onSendStart?: (forkFrom: string | undefined) => void;
   /**
-   * Called when the branch is too long for the model's window and the agent
-   * is being given a summary of its older turns.
+   * Called when the agent's view of the branch is being shortened.
    *
    * This is a note for the user rather than part of the conversation.
    */
-  onCompacting?: () => void;
+  onCompactionStarted?: (notice: CompactionNotice) => void;
+  /**
+   * Called when the agent's view of the branch has been shortened.
+   *
+   * The conversation is named so that a compaction in one conversation does
+   * not clear the notice in another.
+   */
+  onCompactionFinished?: (conversationId: string) => void;
   /** Called once the run has finished and the turn has been saved. */
-  onRunComplete?: () => void;
+  onRunComplete?: (conversationId: string) => void;
 }
 
 /** The text of a user's message. */
@@ -79,8 +93,16 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
             // The compaction notice is for the user, not for the message:
             // the summary is not a turn, and the turns it covers are
             // unchanged.
-            if (event.type === 'compacting') {
-              options.onCompacting?.();
+            if (event.type === 'compactionStarted') {
+              options.onCompactionStarted?.({
+                conversationId,
+                attempt: event.attempt,
+              });
+              return;
+            }
+
+            if (event.type === 'compactionFinished') {
+              options.onCompactionFinished?.(conversationId);
               return;
             }
 
@@ -131,7 +153,7 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
           } finally {
             // The turn is saved whether the run finished, failed or was
             // stopped, so the transcript is re-read either way.
-            options.onRunComplete?.();
+            options.onRunComplete?.(conversationId);
           }
         },
 
