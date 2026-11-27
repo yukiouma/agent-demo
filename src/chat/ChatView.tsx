@@ -1,11 +1,9 @@
 import * as React from 'react';
-import AccountTreeIcon from '@mui/icons-material/AccountTree';
 import CallSplitIcon from '@mui/icons-material/CallSplit';
 import DeleteOutlinedIcon from '@mui/icons-material/DeleteOutlined';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Divider from '@mui/material/Divider';
-import Menu from '@mui/material/Menu';
 import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
@@ -28,14 +26,19 @@ import {
 } from '../tauri/commands';
 import type {
   Conversation,
-  ConversationDetail,
   Model,
+  Turn,
   User,
 } from '../tauri/commands';
 import { createAdapter } from './adapter';
 import { buildBranches, toMessageParts } from './mapParts';
-import type { BranchOption, Branches } from './mapParts';
-import { StepDivider } from './renderers';
+import type { Branches } from './mapParts';
+import { branchUpTo, forConversation, unsavedTurns } from './transcript';
+import {
+  BranchSwitcher,
+  ChatActionsProvider,
+  StepDivider,
+} from './renderers';
 
 const agentUser = { id: 'agent', displayName: 'Agent', role: 'assistant' as const };
 const youUser = { id: 'you', displayName: 'You', role: 'user' as const };
@@ -45,16 +48,16 @@ interface ChatViewProps {
   onLogout: () => void;
 }
 
-/** Builds the message list MUI renders from the active branch. */
-function buildMessages(detail: ConversationDetail): ChatMessage[] {
-  return detail.path.map((turn) => ({
+/** Builds the message list MUI renders from a branch. */
+function buildMessages(path: Turn[], branches: Branches): ChatMessage[] {
+  return path.map((turn) => ({
     id: turn.id,
     conversationId: turn.conversation_id,
     role: turn.role === 'agent' ? ('assistant' as const) : ('user' as const),
     status: 'sent' as const,
     createdAt: turn.created_at,
     author: turn.role === 'agent' ? agentUser : youUser,
-    parts: toMessageParts(turn),
+    parts: toMessageParts(turn, branches[turn.id]),
   }));
 }
 
@@ -62,21 +65,28 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   const [models, setModels] = React.useState<Model[]>([]);
   const [conversations, setConversations] = React.useState<Conversation[]>([]);
   const [activeId, setActiveId] = React.useState<string | undefined>(undefined);
-  const [messages, setMessages] = React.useState<ChatMessage[]>([]);
+  // The branch the server says is active, and the branches hanging off it.
+  const [path, setPath] = React.useState<Turn[]>([]);
   const [branches, setBranches] = React.useState<Branches>({});
+  // The turn being sent and the reply being streamed: the turns the server
+  // has not seen yet.
+  const [live, setLive] = React.useState<ChatMessage[]>([]);
   const [forkParent, setForkParent] = React.useState<string | undefined>(undefined);
   const [confirmingDelete, setConfirmingDelete] = React.useState(false);
-  const [branchMenu, setBranchMenu] = React.useState<{
-    anchor: HTMLElement;
-    options: BranchOption[];
-  } | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
   // The adapter is created once; it reads the current state through refs.
   const activeIdRef = React.useRef(activeId);
   const forkParentRef = React.useRef(forkParent);
+  // The turns the server has told us about. The ones it has not seen yet are
+  // the turn being sent and the reply being streamed; the ones it knows
+  // about but that are not on the active branch belong to a branch that was
+  // left behind.
+  const knownTurnIds = React.useRef<Set<string>>(new Set());
+  const pathRef = React.useRef(path);
   activeIdRef.current = activeId;
   forkParentRef.current = forkParent;
+  pathRef.current = path;
 
   const reloadConversations = React.useCallback(async () => {
     const list = await listConversations();
@@ -86,8 +96,10 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
 
   const reloadConversation = React.useCallback(async (id: string) => {
     const detail = await getConversation(id);
+    knownTurnIds.current = new Set(detail.turns.map((turn) => turn.id));
     setBranches(buildBranches(detail));
-    setMessages(buildMessages(detail));
+    setPath(detail.path);
+    setLive([]);
     return detail;
   }, []);
 
@@ -123,11 +135,48 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     };
   }, [reloadConversations, reloadConversation]);
 
+  /**
+   * The transcript is the server's branch, plus the run in flight.
+   *
+   * The runtime keeps its own list, which is whatever was on screen plus
+   * whatever is being sent now — it does not know that a fork abandoned the
+   * branch the turns came from. So the runtime's list is only mined for the
+   * turns the server has not seen yet, and the branch itself comes from the
+   * server. One branch is on screen at a time by construction.
+   */
+  const handleMessagesChange = React.useCallback((next: ChatMessage[]) => {
+    setLive(
+      unsavedTurns(
+        forConversation(next, activeIdRef.current),
+        knownTurnIds.current,
+      ),
+    );
+  }, []);
+
+  /**
+   * A fork abandons the branch the turns on screen belong to.
+   *
+   * The turns after the fork point leave the transcript as the fork is sent,
+   * so the transcript shows one branch from the moment the new one starts
+   * rather than flickering between two.
+   */
+  const handleSendStart = React.useCallback(
+    (forkParent: string | undefined) => {
+      if (!forkParent) {
+        return;
+      }
+
+      setPath(branchUpTo(pathRef.current, forkParent));
+    },
+    [],
+  );
+
   const adapter = React.useMemo(
     () =>
       createAdapter({
         getConversationId: () => activeIdRef.current,
         getForkParent: () => forkParentRef.current,
+        onSendStart: handleSendStart,
         onRunComplete: () => {
           forkParentRef.current = undefined;
           setForkParent(undefined);
@@ -140,7 +189,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
           })();
         },
       }),
-    [reloadConversations, reloadConversation],
+    [handleSendStart, reloadConversations, reloadConversation],
   );
 
   const handleSelectConversation = React.useCallback(
@@ -150,7 +199,6 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
       }
       setError(null);
       setConfirmingDelete(false);
-      setBranchMenu(null);
       forkParentRef.current = undefined;
       setForkParent(undefined);
       setActiveId(id);
@@ -251,8 +299,9 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
         await reloadConversation(next.id);
       } else {
         setActiveId(undefined);
-        setMessages([]);
+        setPath([]);
         setBranches({});
+        setLive([]);
       }
     } catch (cause) {
       setError(String(cause));
@@ -262,13 +311,13 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
   /**
    * The actions under each message bubble.
    *
-   * A fork can only start from something the user said, and the branches are
-   * only offered on a turn that has more than one child.
+   * A fork can only start from something the user said, so it appears on a
+   * user turn. The branches are not here: they are shown on the branch point
+   * itself, where they are always on screen.
    */
   const messageActions = React.useCallback(
     (context: ChatMessageActionsResolveContext) => {
       const extraActions: ChatMessageExtraAction[] = [];
-      const options = branches[context.messageId];
 
       if (context.role === 'user') {
         extraActions.push({
@@ -279,24 +328,9 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
         });
       }
 
-      if (options) {
-        extraActions.push({
-          id: 'branches',
-          label: `Branches (${options.length})`,
-          icon: <AccountTreeIcon />,
-          onClick: (event) => {
-            // `currentTarget` is only valid while the event is being
-            // dispatched, so the node is captured now for the menu to anchor
-            // to on the next render.
-            const anchor = event.currentTarget;
-            setBranchMenu({ anchor, options });
-          },
-        });
-      }
-
       return { extraActions };
     },
-    [branches, forkParent, handleFork],
+    [forkParent, handleFork],
   );
 
   const chatConversations: ChatConversation[] = conversations.map((conversation) => ({
@@ -313,68 +347,62 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     (conversation) => conversation.id === activeId,
   );
 
+  const messages = React.useMemo(
+    () => [...buildMessages(path, branches), ...live],
+    [path, branches, live],
+  );
+
+  const actions = React.useMemo(
+    () => ({ onSwitchBranch: handleSwitchBranch }),
+    [handleSwitchBranch],
+  );
+
   return (
     <Box sx={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
-      <ChatBox
-        adapter={adapter}
-        activeConversationId={activeId}
-        conversations={chatConversations}
-        messages={messages}
-        variant="compact"
-        features={{
-          conversationList: true,
-          attachments: false,
-          suggestions: false,
-          helperText: true,
-        }}
-        onActiveConversationChange={handleSelectConversation}
-        onMessagesChange={setMessages}
-        partRenderers={{
-          'step-start': StepDivider,
-        }}
-        slotProps={{
-          messageActions,
-          // The pending fork is announced under the composer, where the next
-          // message is typed, rather than in a panel away from it.
-          composerHelperText: {
-            children: forkParent ? (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                <Typography variant="caption" color="text.secondary">
-                  The next message starts a new branch.
-                </Typography>
-                <Button size="small" onClick={() => handleFork(forkParent)}>
-                  Cancel
-                </Button>
-              </Box>
-            ) : null,
-          },
-        }}
-        sx={{
-          flex: 1,
-          minWidth: 0,
-          borderRight: 1,
-          borderColor: 'divider',
-        }}
-      />
-
-      <Menu
-        anchorEl={branchMenu?.anchor ?? null}
-        open={branchMenu !== null}
-        onClose={() => setBranchMenu(null)}
-      >
-        {branchMenu?.options.map((option) => (
-          <MenuItem
-            key={option.turnId}
-            selected={option.active}
-            onClick={() => {
-              setBranchMenu(null);
-              void handleSwitchBranch(option.turnId);
-            }}
-          >
-            {option.label}
-          </MenuItem>
-        ))}
-      </Menu>
+      <ChatActionsProvider value={actions}>
+        <ChatBox
+          adapter={adapter}
+          activeConversationId={activeId}
+          conversations={chatConversations}
+          messages={messages}
+          variant="compact"
+          features={{
+            conversationList: true,
+            attachments: false,
+            suggestions: false,
+            helperText: true,
+          }}
+          onActiveConversationChange={handleSelectConversation}
+          onMessagesChange={handleMessagesChange}
+          partRenderers={{
+            'step-start': StepDivider,
+            'data-branch': BranchSwitcher,
+          }}
+          slotProps={{
+            messageActions,
+            // The pending fork is announced under the composer, where the next
+            // message is typed, rather than in a panel away from it.
+            composerHelperText: {
+              children: forkParent ? (
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <Typography variant="caption" color="text.secondary">
+                    The next message starts a new branch.
+                  </Typography>
+                  <Button size="small" onClick={() => handleFork(forkParent)}>
+                    Cancel
+                  </Button>
+                </Box>
+              ) : null,
+            },
+          }}
+          sx={{
+            flex: 1,
+            minWidth: 0,
+            borderRight: 1,
+            borderColor: 'divider',
+          }}
+        />
+      </ChatActionsProvider>
 
       <Box
         sx={{

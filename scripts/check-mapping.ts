@@ -10,8 +10,11 @@
 
 import { ChunkMapper } from '../src/chat/mapEvents';
 import { buildBranches, toMessageParts } from '../src/chat/mapParts';
+import type { BranchData } from '../src/chat/mapParts';
+import { branchUpTo, forConversation, unsavedTurns } from '../src/chat/transcript';
 import type { AgentEvent } from '../src/tauri/events';
 import type { ConversationDetail, Turn } from '../src/tauri/commands';
+import type { ChatMessage } from '@mui/x-chat/core';
 
 let failures = 0;
 
@@ -232,6 +235,79 @@ check(
   'a turn with one child is not a branch point',
   branches.a2 === undefined,
   branches,
+);
+
+console.log('\nbranch points -> message parts');
+
+const branchParts = toMessageParts(u1, branches.u1);
+
+check(
+  'the branch point carries the switcher',
+  branchParts[branchParts.length - 1]?.type === 'data-branch',
+  branchParts,
+);
+
+check(
+  'the switcher knows which branch is showing',
+  (branchParts[branchParts.length - 1] as { data?: BranchData })?.data?.options
+    ?.find((option) => option.active)?.turnId === 'a2',
+  branchParts[branchParts.length - 1],
+);
+
+const plainParts = toMessageParts(a2);
+
+check(
+  'a turn that is not a branch point carries no switcher',
+  plainParts.every((part) => part.type !== 'data-branch'),
+  plainParts,
+);
+
+console.log('\nthe transcript shows one branch');
+
+check(
+  'a fork leaves the branch up to the turn it forks from',
+  branchUpTo([u1, u2, a2], 'u1').map((turn) => turn.id).join() === 'u1',
+  branchUpTo([u1, u2, a2], 'u1'),
+);
+
+check(
+  'a fork further down leaves the turns above it',
+  branchUpTo([u1, u2, a2], 'u2').map((turn) => turn.id).join() === 'u1,u2',
+  branchUpTo([u1, u2, a2], 'u2'),
+);
+
+const known = new Set([u1.id, a1.id, u2.id, a2.id]);
+
+const runtimeList = [
+  { id: u1.id, role: 'user', conversationId: 'c-1', parts: [] },
+  { id: a1.id, role: 'assistant', conversationId: 'c-1', parts: [] },
+  { id: 'new-turn', role: 'user', conversationId: 'c-1', parts: [] },
+] as unknown as ChatMessage[];
+
+check(
+  'the turns of the branch that was left behind are not shown',
+  unsavedTurns(runtimeList, known).map((message) => message.id).join() ===
+    'new-turn',
+  unsavedTurns(runtimeList, known),
+);
+
+const strayList = [
+  ...runtimeList,
+  { id: 'other-conversation', role: 'user', conversationId: 'c-2', parts: [] },
+] as unknown as ChatMessage[];
+
+check(
+  'a run left behind in another conversation is not shown',
+  forConversation(strayList, 'c-1')
+    .map((message) => message.id)
+    .join() === 'u1,a1,new-turn',
+  forConversation(strayList, 'c-1'),
+);
+
+check(
+  'with no conversation on screen nothing is shown',
+  forConversation(strayList, undefined).length === 0,
+  forConversation(strayList, undefined),
 );
 
 console.log(

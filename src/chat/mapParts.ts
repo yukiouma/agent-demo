@@ -30,13 +30,25 @@ export interface BranchOption {
  */
 export type Branches = Record<string, BranchOption[]>;
 
+/** The payload of the `data-branch` part, which renders the branch switcher. */
+export interface BranchData {
+  turnId: string;
+  options: BranchOption[];
+}
+
 /**
  * Turns a stored turn into the message parts MUI renders.
  *
  * A tool call and its result are two rows in the database but one part in the
  * UI, so the result is folded into the call's part.
+ *
+ * A turn that is a branch point also carries the part that switches between
+ * its branches.
  */
-export function toMessageParts(turn: Turn): ChatMessagePart[] {
+export function toMessageParts(
+  turn: Turn,
+  branch?: BranchOption[],
+): ChatMessagePart[] {
   const parts: ChatMessagePart[] = [];
   const toolParts = new Map<
     string,
@@ -112,6 +124,13 @@ export function toMessageParts(turn: Turn): ChatMessagePart[] {
       default:
         break;
     }
+  }
+
+  if (branch) {
+    parts.push({
+      type: 'data-branch',
+      data: { turnId: turn.id, options: branch } satisfies BranchData,
+    });
   }
 
   return parts;

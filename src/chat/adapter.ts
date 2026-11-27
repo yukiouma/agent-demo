@@ -14,6 +14,13 @@ export interface AdapterOptions {
   getConversationId: () => string | undefined;
   /** When set, the message starts a new branch from this turn. */
   getForkParent?: () => string | undefined;
+  /**
+   * Called when a message is sent, before the run starts.
+   *
+   * The parent turn is the one the message branches from, or undefined when
+   * the message continues the active branch.
+   */
+  onSendStart?: (forkParent: string | undefined) => void;
   /** Called once the run has finished and the turn has been saved. */
   onRunComplete?: () => void;
 }
@@ -46,6 +53,11 @@ export function createAdapter(options: AdapterOptions): ChatAdapter {
 
       const forkParent = options.getForkParent?.();
       let closed = false;
+
+      // The branch the turns on screen belong to is abandoned the moment a
+      // fork is sent, so the transcript has to hear about it before the run
+      // starts rather than after it finishes.
+      options.onSendStart?.(forkParent);
 
       const stream = new ReadableStream<ChatMessageChunk>({
         async start(controller) {
