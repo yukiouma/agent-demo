@@ -5,15 +5,15 @@ A desktop agent that answers questions, calls tools, runs background jobs, and s
 ## Language
 
 **Conversation**:
-A named, owned thread of turns. The unit the user browses in the sidebar; it holds a system prompt and a tree of turns.
+A named, owned thread of turns. The unit the user browses in the sidebar; it holds a tree of turns.
 _Avoid_: Thread, Session, Chat
 
 **Turn**:
-One node in a conversation's tree — either a single user input, or one complete agent reply.
-_Avoid_: Message, Chat Message, Prompt, Entry
+One node in a conversation's tree — the conversation's system prompt, a single user input, or one complete agent reply. The system prompt is the root of the tree, and every other turn hangs off it.
+_Avoid_: Message, Chat Message, Entry
 
 **Part**:
-An ordered component of an agent turn — reasoning, text, a tool call, or a tool result. A turn is only ever read and written as a whole set of parts.
+An ordered component of a turn — reasoning, text, a tool call, or a tool result. A turn is read as a whole set of parts; the system turn's text is the only part that is ever rewritten.
 _Avoid_: Chunk, Block, Segment
 
 **Fork**:

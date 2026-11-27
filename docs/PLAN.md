@@ -43,7 +43,7 @@ The LLM is Ollama, reached through its Anthropic-compatible `POST /v1/messages` 
 
 Single migration, `server/migrations/0001_init.sql`, applied by `sqlx::migrate!` at startup. The migration creates **tables only** — the `agent_demo` database already exists and is used as-is; nothing in the server creates or drops a database.
 
-A second migration, `server/migrations/0002_default_system_prompt.sql`, gives every conversation a system prompt: it sets the column default and backfills the conversations that hold a blank one. The turns keep the snapshot they were made with — those turns really were run without a prompt.
+A second migration, `server/migrations/0002_default_system_prompt.sql`, gives every conversation a system prompt: it sets the column default and backfills the conversations that hold a blank one. A third, `server/migrations/0003_system_prompt_is_the_root_turn.sql`, moves the prompt out of the conversation row and into the tree.
 
 ```sql
 CREATE TABLE users (
@@ -63,7 +63,6 @@ CREATE TABLE conversations (
     id                  TEXT PRIMARY KEY,
     owner_id            TEXT NOT NULL REFERENCES users(id),
     title               TEXT NOT NULL DEFAULT 'New conversation',
-    system_prompt       TEXT NOT NULL DEFAULT 'You are a helpful assistant',
     model_id            TEXT NOT NULL REFERENCES models(id),
     current_leaf_turn_id TEXT,               -- active branch pointer (FK added below)
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -74,8 +73,7 @@ CREATE TABLE turns (
     id              TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     parent_turn_id  TEXT REFERENCES turns(id),
-    role            TEXT NOT NULL CHECK (role IN ('user', 'agent')),
-    system_prompt   TEXT NOT NULL,           -- snapshot taken when the turn was made
+    role            TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
     model_id        TEXT NOT NULL REFERENCES models(id),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -105,7 +103,9 @@ CREATE INDEX parts_turn_idx          ON parts (turn_id, ordinal);
 
 **Ordering** comes from the tree, not from a position column on `turns`: a path is reconstructed by walking up `parent_turn_id` from the leaf. `parts.ordinal` exists because parts are written in a second insert and their order must be a fact of the data, not of the query plan.
 
-**Append-only.** No route edits or deletes a turn or a part. The only mutations are `current_leaf_turn_id`, the conversation's settings, and inserting new turns.
+**The system prompt is the root of the tree.** Every conversation has exactly one turn of role `system`, holding the prompt as its text; it is the root, and every other turn hangs off it, directly or through the turns above. The prompt is therefore stored once, in the place the model reads it from, rather than on the conversation row and again on every turn.
+
+**Append-only.** No route edits or deletes a turn or a part, with one exception: the system turn's text is a setting rather than something that was said, so changing the prompt rewrites it. The only other mutations are `current_leaf_turn_id`, the conversation's settings, and inserting new turns.
 
 ---
 
@@ -135,7 +135,9 @@ server/src/
 
 **Deleting a conversation.** `DELETE /conversations/:id` removes the conversation; the turns and their parts go with it, by the schema's cascades. The active-branch pointer is cleared first, so the cascade does not have to reason about the foreign key that references it. The desktop app stops a run in flight before it deletes: the run's reply would have nowhere to go.
 
-**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` takes the turn it forks from and creates a user turn as that turn's **sibling** — it takes the turn's place, sharing everything above it — and advances the pointer to the new turn. This is the fork, and it is the only way a second branch comes into existence. The turn being forked must be a **user** turn, and it must have a parent: the first turn of a conversation has nothing above it to share, so it cannot be forked. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
+**Turn creation.** `POST /messages` creates a user turn parented on `current_leaf_turn_id` and advances that pointer. `POST /fork` takes the turn it forks from and creates a user turn as that turn's **sibling** — it takes the turn's place, sharing everything above it — and advances the pointer to the new turn. This is the fork, and it is the only way a second branch comes into existence. The turn being forked must be a **user** turn. `POST /branch` moves the pointer without creating anything, which is how the user switches between existing branches.
+
+**The prompt.** `PATCH /conversations/:id` rewrites the text of the conversation's system turn. A prompt that is present but blank means "unset", not "no prompt": it resolves to the default. A prompt that is absent leaves the stored one alone.
 
 **Reading a conversation.** `GET /conversations/:id` returns the conversation plus every turn and its parts. The client reconstructs the active path locally by walking up from `current_leaf_turn_id`; the server returns the whole tree so the branch switcher can show what else exists.
 
@@ -176,12 +178,13 @@ model.wire = model.wire.clone().with_default_max_tokens(4096);
 
 `AgentBuilder::new(model).preamble(system_prompt).max_tokens(4096).tool(…)` for each tool, built per run so the system prompt and model come from the conversation. `agent.prompt(user_text).history(previous).max_turns(N).stream()` yields `MultiTurnStreamItem`, which is already `Serialize`.
 
-**The system prompt** comes from the conversation, and a conversation always has one. A request that gives no prompt, or gives a blank one, resolves to the default — `DEFAULT_SYSTEM_PROMPT` in the server's conversations route. There is no "no preamble" state: a blank prompt means "unset", not "none". The prompt a turn was made with is snapshotted onto that turn, so editing the conversation's prompt affects only the turns made after the edit.
+**The system prompt** is the conversation's system turn, and the preamble is read from it. A request that gives no prompt, or gives a blank one, resolves to the default — `DEFAULT_SYSTEM_PROMPT` in the server's conversations route. There is no "no preamble" state: a blank prompt means "unset", not "none". The prompt is not snapshotted onto the turns, so it is read fresh for every run: editing it affects the turns made after the edit.
 
 ### 4.3 Rebuilding history
 
 The path's turns are converted back to rig `Message`s:
 
+- system turn → not replayed at all: it is the preamble, not a message.
 - user turn → `Message::user(text)`
 - agent turn → a *sequence*: accumulate consecutive text / tool_call parts into one assistant message, close it when a `tool_result` part appears, emit `Message::user([tool_result])`, then continue accumulating.
 
@@ -315,11 +318,11 @@ One entry per conversation. The preview text is derived from the last turn's tex
 
 ### 5.5 Forking and branches
 
-**Fork** is an action on a message, not a part of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message. It appears on a user turn — a fork starts from something the user said — and only on one that has a parent, because the first turn of a conversation has nothing above it to share. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
+**Fork** is an action on a message, not a part of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message. It appears on a user turn — a fork starts from something the user said. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
 
 **The branch switcher** is the other half. A turn with more than one child is a branch point, and it carries a `data-branch` part that renders a chip counting the branches — "2 / 3" — with a menu of the branches behind it. The chip is always on screen rather than hidden behind a hover: it is the only way back to the branch the user left, and a branch that cannot be seen cannot be returned to. When the user is not on the first branch the chip is filled rather than outlined, so it is visible that the transcript is showing a side branch.
 
-A fork replaces the turn it forks from, so the branch point is the agent turn *above* the forked one, not the forked turn itself.
+A fork replaces the turn it forks from, so the branch point is the turn *above* the forked one, not the forked turn itself. For the first message of a conversation that is the system turn, which is why the first message can be forked: the prompt is above it to share.
 
 ### 5.6 One branch on screen
 
