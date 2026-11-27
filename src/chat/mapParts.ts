@@ -1,6 +1,38 @@
-import type { ChatMessagePart } from '@mui/x-chat/core';
+import type { ChatMessage, ChatMessagePart } from '@mui/x-chat/core';
 
 import type { ConversationDetail, Turn } from '../tauri/commands';
+
+export const agentUser = {
+  id: 'agent',
+  displayName: 'Agent',
+  role: 'assistant' as const,
+};
+
+export const youUser = { id: 'you', displayName: 'You', role: 'user' as const };
+
+/**
+ * The messages MUI renders from a branch.
+ *
+ * The system turn is not a message: the prompt is a setting, and the
+ * settings panel shows it. The transcript starts with what was said rather
+ * than with how the agent was told to behave.
+ */
+export function buildMessages(
+  path: Turn[],
+  branches: Branches,
+): ChatMessage[] {
+  return path
+    .filter((turn) => turn.role !== 'system')
+    .map((turn) => ({
+      id: turn.id,
+      conversationId: turn.conversation_id,
+      role: turn.role === 'agent' ? ('assistant' as const) : ('user' as const),
+      status: 'sent' as const,
+      createdAt: turn.created_at,
+      author: turn.role === 'agent' ? agentUser : youUser,
+      parts: toMessageParts(turn, branches[turn.id]),
+    }));
+}
 
 export interface ToolCallData {
   tool_call_id: string;

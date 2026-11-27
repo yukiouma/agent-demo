@@ -9,7 +9,7 @@
  */
 
 import { ChunkMapper } from '../src/chat/mapEvents';
-import { buildBranches, systemPromptOf, toMessageParts } from '../src/chat/mapParts';
+import { buildBranches, buildMessages, systemPromptOf, toMessageParts } from '../src/chat/mapParts';
 import type { BranchData } from '../src/chat/mapParts';
 import { branchAbove, forConversation, unsavedTurns } from '../src/chat/transcript';
 import type { AgentEvent } from '../src/tauri/events';
@@ -251,6 +251,20 @@ check(
   systemPromptOf([u1, a1]),
 );
 
+const messages = buildMessages(forked.path, branches);
+
+check(
+  'the system turn is not a message',
+  !messages.some((message) => message.id === system.id),
+  messages.map((message) => message.id),
+);
+
+check(
+  'the transcript starts with what was said',
+  messages[0]?.id === u2.id,
+  messages.map((message) => message.id),
+);
+
 console.log('\nbranch points -> message parts');
 
 const branchParts = toMessageParts(system, branches.sys);
@@ -291,7 +305,7 @@ check(
 );
 
 check(
-  'forking the first message leaves the system turn behind it',
+  'the branch above the first message keeps the system turn',
   branchAbove([system, u1, a1], 'u1').map((turn) => turn.id).join() === 'sys',
   branchAbove([system, u1, a1], 'u1'),
 );

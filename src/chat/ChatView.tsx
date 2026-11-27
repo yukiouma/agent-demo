@@ -31,10 +31,15 @@ import type {
   User,
 } from '../tauri/commands';
 import { createAdapter } from './adapter';
-import { buildBranches, toMessageParts } from './mapParts';
+import {
+  agentUser,
+  buildBranches,
+  buildMessages,
+  systemPromptOf,
+  youUser,
+} from './mapParts';
 import type { Branches } from './mapParts';
 import { branchAbove, forConversation, unsavedTurns } from './transcript';
-import { systemPromptOf } from './mapParts';
 import {
   BranchSwitcher,
   ChatActionsProvider,
@@ -42,35 +47,9 @@ import {
 } from './renderers';
 import { SendOrStopButton } from './SendButton';
 
-const agentUser = { id: 'agent', displayName: 'Agent', role: 'assistant' as const };
-const youUser = { id: 'you', displayName: 'You', role: 'user' as const };
-
 interface ChatViewProps {
   user: User;
   onLogout: () => void;
-}
-
-/** Builds the message list MUI renders from a branch. */
-function buildMessages(path: Turn[], branches: Branches): ChatMessage[] {
-  return path.map((turn) => ({
-    id: turn.id,
-    conversationId: turn.conversation_id,
-    role:
-      turn.role === 'agent'
-        ? ('assistant' as const)
-        : turn.role === 'system'
-          ? ('system' as const)
-          : ('user' as const),
-    status: 'sent' as const,
-    createdAt: turn.created_at,
-    author:
-      turn.role === 'agent'
-        ? agentUser
-        : turn.role === 'user'
-          ? youUser
-          : undefined,
-    parts: toMessageParts(turn, branches[turn.id]),
-  }));
 }
 
 export default function ChatView({ user, onLogout }: ChatViewProps) {
@@ -324,10 +303,11 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
    * The actions under each message bubble.
    *
    * A fork can only start from something the user said, so it appears on a
-   * user turn — and only on one that has something above it, because the
-   * first turn of a conversation has nothing to share. The branches are not
-   * here: they are shown on the branch point itself, where they are always
-   * on screen.
+   * user turn. It does not appear on the first message of a conversation:
+   * the branch point there would be the system turn, which is a setting
+   * rather than something shown in the transcript, so there would be no way
+   * back to the branch the user left. The branches are not here either: they
+   * are shown on the branch point itself, where they are always on screen.
    */
   const messageActions = React.useCallback(
     (context: ChatMessageActionsResolveContext) => {
@@ -338,7 +318,13 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
           (candidate) => candidate.id === context.messageId,
         );
 
-        if (turn?.parent_turn_id) {
+        const systemTurn = pathRef.current.find(
+          (candidate) => candidate.role === 'system',
+        );
+
+        const isFirstMessage = turn?.parent_turn_id === systemTurn?.id;
+
+        if (turn && !isFirstMessage) {
           extraActions.push({
             id: 'fork',
             label: forkFrom === context.messageId ? 'Forking here' : 'Fork',
