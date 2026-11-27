@@ -318,15 +318,17 @@ One entry per conversation. The preview text is derived from the last turn's tex
 
 ### 5.5 Forking and branches
 
-**Fork** is an action on a message, not a part of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message. It appears on a user turn — a fork starts from something the user said. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
+**Fork** is an action on a message, not a part of one: MUI's `slotProps.messageActions` takes a function of the message context, so the actions offered can differ per message. It appears on a user turn — a fork starts from something the user said — but not on the first message of a conversation. It *arms* the fork rather than creating anything: the next message sent becomes the new branch. The armed state is announced under the composer, where that message is typed, and the Fork action on that turn reads "Forking here"; clicking it again cancels.
 
 **The branch switcher** is the other half. A turn with more than one child is a branch point, and it carries a `data-branch` part that renders a chip counting the branches — "2 / 3" — with a menu of the branches behind it. The chip is always on screen rather than hidden behind a hover: it is the only way back to the branch the user left, and a branch that cannot be seen cannot be returned to. When the user is not on the first branch the chip is filled rather than outlined, so it is visible that the transcript is showing a side branch.
 
-A fork replaces the turn it forks from, so the branch point is the turn *above* the forked one, not the forked turn itself. For the first message of a conversation that is the system turn, which is why the first message can be forked: the prompt is above it to share.
+A fork replaces the turn it forks from, so the branch point is the turn *above* the forked one, not the forked turn itself. The first message of a conversation cannot be forked, because the branch point there would be the system turn — a setting rather than something shown in the transcript, so there would be no way back to the branch the user left.
 
 ### 5.6 One branch on screen
 
 **The transcript is the server's branch, not the runtime's message list.** MUI's runtime keeps a list of its own — whatever was on screen, plus whatever is being sent now — and it does not know that a fork abandoned the branch the turns came from. So the transcript is built from two pieces: the branch the server says is active, and the turns the server has not seen yet (the one being sent and the reply being streamed). The runtime's list is only mined for those unsaved turns; everything in it that the server knows about is either already on the branch or belongs to a branch that was left behind.
+
+**The system turn is not a message.** The prompt is a setting, and the settings panel shows it; the transcript skips it, so the conversation starts with what was said rather than with how the agent was told to behave.
 
 A fork abandons its branch the moment it is sent, so the forked turn and its reply leave the transcript as the fork goes out, rather than after the agent has finished answering.
 

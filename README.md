@@ -91,7 +91,7 @@ Forking a user turn starts a second branch that takes its place. The new turn ha
 
 Turns are append-only, with one exception: the system turn holds a setting rather than something that was said, so changing the prompt rewrites it. Nothing edits or deletes a turn — a failed or cancelled run still records whatever the agent produced, with an error part saying what happened. A whole conversation can be deleted, and its turns go with it, but no turn is ever removed on its own.
 
-Every conversation holds a system prompt. A request that gives none, or gives a blank one, gets the default — `You are a helpful assistant`. The prompt is the conversation's system turn, which is the root of its tree: every other turn hangs off it.
+Every conversation holds a system prompt. A request that gives none, or gives a blank one, gets the default — `You are a helpful assistant`. The prompt is the conversation's system turn, which is the root of its tree: every other turn hangs off it. It is a setting rather than a message, so the settings panel is where you edit it, not the conversation.
 
 ## Checking it works
 

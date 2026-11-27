@@ -10,7 +10,7 @@ An earlier version of this decision made `U2'` a *child* of `U1` instead, so tha
 
 Under the sibling rule the tree alternates strictly between user and agent turns, so that problem does not arise: the agent's history for a fork is everything above `A0`, and the fork's own question is the only user turn in it.
 
-**The first turn of a conversation cannot be forked.** It has nothing above it to share, so a fork of it would be a second root with no common ancestor — a branch the user could not return to, and one with no branch point to switch from. The server refuses it and the app does not offer the fork.
+**The first message of a conversation cannot be forked.** The branch point for a fork of it would be the system turn, which is a setting rather than something shown in the transcript, so the switcher would land on something the user cannot see and there would be no way back to the branch they left. The server refuses it and the app does not offer the fork.
 
 ## Considered Options
 
