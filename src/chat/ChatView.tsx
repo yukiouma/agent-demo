@@ -398,7 +398,7 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
           onActiveConversationChange={handleSelectConversation}
           onMessagesChange={handleMessagesChange}
           partRenderers={{
-            'step-start': StepDivider,
+            // 'step-start': StepDivider,
             'data-branch': BranchSwitcher,
             'data-summary': SummaryMarker,
           }}
