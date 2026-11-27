@@ -192,7 +192,10 @@ pub async fn run_agent(
     }
 
     if status == "cancelled" {
-        parts.push(PartPayload::text("error", "the run was cancelled"));
+        parts.push(PartPayload::text(
+            "error",
+            "you stopped this before the agent finished",
+        ));
     }
 
     RunOutcome { parts, status }

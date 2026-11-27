@@ -120,7 +120,7 @@ pub async fn send_message(
 pub async fn fork_message(
     state: State<'_, AppState>,
     conversation_id: String,
-    parent_turn_id: String,
+    fork_from_turn_id: String,
     content: String,
     user_message_id: String,
     on_event: Channel<AgentEvent>,
@@ -128,7 +128,7 @@ pub async fn fork_message(
     run_turn(
         state.inner(),
         conversation_id,
-        Some(parent_turn_id),
+        Some(fork_from_turn_id),
         content,
         user_message_id,
         channel_sink(on_event),
@@ -165,18 +165,21 @@ fn channel_sink(on_event: Channel<AgentEvent>) -> EventSink {
 
 /// The shared shape of sending a message and forking a branch: record the
 /// user's turn, run the agent on it, then record the agent's turn.
+///
+/// `fork_from_turn_id` is the turn a fork takes the place of, when the
+/// message starts a new branch rather than continuing the active one.
 pub async fn run_turn(
     state: &AppState,
     conversation_id: String,
-    parent_turn_id: Option<String>,
+    fork_from_turn_id: Option<String>,
     content: String,
     user_message_id: String,
     sink: EventSink,
 ) -> Result<(), String> {
-    let user_turn = match &parent_turn_id {
-        Some(parent) => state
+    let user_turn = match &fork_from_turn_id {
+        Some(fork_from) => state
             .server
-            .post_fork(&conversation_id, parent, &content, &user_message_id)
+            .post_fork(&conversation_id, fork_from, &content, &user_message_id)
             .await
             .map_err(|error| error.to_string())?,
         None => state

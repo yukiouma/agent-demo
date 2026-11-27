@@ -208,13 +208,13 @@ impl ServerClient {
     pub async fn post_fork(
         &self,
         conversation_id: &str,
-        parent_turn_id: &str,
+        fork_from_turn_id: &str,
         content: &str,
         turn_id: &str,
     ) -> anyhow::Result<TurnDto> {
         #[derive(Serialize)]
         struct Body<'a> {
-            parent_turn_id: &'a str,
+            fork_from_turn_id: &'a str,
             content: &'a str,
             turn_id: &'a str,
         }
@@ -223,7 +223,7 @@ impl ServerClient {
             Method::POST,
             &format!("/conversations/{conversation_id}/fork"),
             &Body {
-                parent_turn_id,
+                fork_from_turn_id,
                 content,
                 turn_id,
             },
