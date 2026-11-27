@@ -9,9 +9,9 @@
  */
 
 import { ChunkMapper } from '../src/chat/mapEvents';
-import { toMessageParts } from '../src/chat/mapParts';
+import { buildBranches, toMessageParts } from '../src/chat/mapParts';
 import type { AgentEvent } from '../src/tauri/events';
-import type { Turn } from '../src/tauri/commands';
+import type { ConversationDetail, Turn } from '../src/tauri/commands';
 
 let failures = 0;
 
@@ -155,6 +155,83 @@ check(
   'the answer is the last part',
   parts[parts.length - 1]?.type === 'text',
   parts,
+);
+
+console.log('\nturns -> branches');
+
+// A conversation that has been forked: `u1` has two children, so it is a
+// branch point, and the active path runs down the fork rather than the
+// original reply.
+function stubTurn(
+  id: string,
+  role: 'user' | 'agent',
+  parent: string | null,
+  text: string,
+): Turn {
+  return {
+    id,
+    conversation_id: 'c-1',
+    parent_turn_id: parent,
+    role,
+    system_prompt: '',
+    model_id: 'gpt-oss:20b',
+    created_at: '2026-01-01T00:00:00.000Z',
+    parts: [{ id: `${id}-p1`, turn_id: id, ordinal: 0, kind: 'text', text, data: null }],
+  };
+}
+
+const u1 = stubTurn('u1', 'user', null, 'add up 2 and 3');
+const a1 = stubTurn('a1', 'agent', 'u1', 'the answer is 5');
+const u2 = stubTurn('u2', 'user', 'u1', 'actually, add up 2 and 4');
+const a2 = stubTurn('a2', 'agent', 'u2', 'the answer is 6');
+
+const forked: ConversationDetail = {
+  conversation: {
+    id: 'c-1',
+    title: 'add up',
+    system_prompt: 'You are a helpful assistant',
+    model_id: 'gpt-oss:20b',
+    current_leaf_turn_id: 'a2',
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+    preview: 'the answer is 6',
+  },
+  turns: [u1, a1, u2, a2],
+  path: [u1, u2, a2],
+};
+
+const branches = buildBranches(forked);
+
+check(
+  'the branch point lists both branches',
+  branches.u1?.length === 2,
+  branches,
+);
+
+check(
+  'the branch the user is on is the active one',
+  branches.u1?.find((option) => option.turnId === 'a2')?.active === true &&
+    branches.u1?.find((option) => option.turnId === 'a1')?.active === false,
+  branches.u1,
+);
+
+check(
+  'a branch is labelled by the turn it starts at',
+  branches.u1?.find((option) => option.turnId === 'a2')?.label === 'actually, add up 2 and 4',
+  branches.u1,
+);
+
+check(
+  'a branch is identified by its leaf, not by the turn it starts at',
+  branches.u1?.find((option) => option.label === 'actually, add up 2 and 4')?.turnId === 'a2' &&
+    branches.u1?.find((option) => option.label === 'the answer is 5')?.turnId === 'a1',
+  branches.u1,
+);
+
+check(
+  'a turn with one child is not a branch point',
+  branches.a2 === undefined,
+  branches,
 );
 
 console.log(
