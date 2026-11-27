@@ -23,7 +23,6 @@ pub struct ModelDto {
 pub struct ConversationDto {
     pub id: String,
     pub title: String,
-    pub system_prompt: String,
     pub model_id: String,
     /// The turn a new message continues from — the active branch.
     pub current_leaf_turn_id: Option<String>,
@@ -49,9 +48,8 @@ pub struct TurnDto {
     pub id: String,
     pub conversation_id: String,
     pub parent_turn_id: Option<String>,
-    /// `user` | `agent`
+    /// `user` | `agent` | `system`
     pub role: String,
-    pub system_prompt: String,
     pub model_id: String,
     pub created_at: DateTime<Utc>,
     pub parts: Vec<PartDto>,
@@ -118,7 +116,6 @@ pub struct InsertTurnRequest {
     pub turn_id: String,
     pub parent_turn_id: Option<String>,
     pub role: String,
-    pub system_prompt: String,
     pub model_id: String,
     pub parts: Vec<PartPayload>,
 }

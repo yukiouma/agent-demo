@@ -59,11 +59,13 @@ pub fn router() -> Router<AppState> {
 struct ConversationRow {
     id: String,
     title: String,
-    system_prompt: String,
     model_id: String,
     current_leaf_turn_id: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// The role of the active leaf. A conversation whose leaf is the system
+    /// turn has no messages yet.
+    leaf_role: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -72,7 +74,6 @@ struct TurnRow {
     conversation_id: String,
     parent_turn_id: Option<String>,
     role: String,
-    system_prompt: String,
     model_id: String,
     created_at: DateTime<Utc>,
 }
@@ -94,10 +95,12 @@ async fn list_conversations(
     user: AuthUser,
 ) -> Result<Json<Vec<ConversationDto>>, ApiError> {
     let rows = sqlx::query_as::<_, ConversationRow>(
-        "SELECT id, title, system_prompt, model_id, current_leaf_turn_id, created_at, updated_at
-         FROM conversations
-         WHERE owner_id = $1
-         ORDER BY updated_at DESC",
+        "SELECT c.id, c.title, c.model_id, c.current_leaf_turn_id, c.created_at, c.updated_at,
+                t.role AS leaf_role
+         FROM conversations c
+         LEFT JOIN turns t ON t.id = c.current_leaf_turn_id
+         WHERE c.owner_id = $1
+         ORDER BY c.updated_at DESC",
     )
     .bind(&user.id)
     .fetch_all(&state.pool)
@@ -132,16 +135,27 @@ async fn create_conversation(
     let system_prompt = resolve_system_prompt(request.system_prompt.as_deref().unwrap_or_default());
 
     sqlx::query(
-        "INSERT INTO conversations (id, owner_id, title, system_prompt, model_id)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO conversations (id, owner_id, title, model_id)
+         VALUES ($1, $2, $3, $4)",
     )
     .bind(&id)
     .bind(&user.id)
     .bind(&title)
-    .bind(&system_prompt)
     .bind(&model_id)
     .execute(&state.pool)
     .await?;
+
+    // The prompt is the conversation's system turn, and the system turn is the
+    // root of the tree: every other turn hangs off it, directly or through
+    // the turns above.
+    let system_turn_id =
+        insert_system_turn(&state, &id, &model_id, &system_prompt).await?;
+
+    sqlx::query("UPDATE conversations SET current_leaf_turn_id = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&system_turn_id)
+        .execute(&state.pool)
+        .await?;
 
     let row = load_conversation(&state, &id, &user.id).await?;
 
@@ -160,7 +174,7 @@ async fn get_conversation(
     let preview = latest_text_preview(&state, row.current_leaf_turn_id.as_deref()).await?;
 
     let turn_rows = sqlx::query_as::<_, TurnRow>(
-        "SELECT id, conversation_id, parent_turn_id, role, system_prompt, model_id, created_at
+        "SELECT id, conversation_id, parent_turn_id, role, model_id, created_at
          FROM turns
          WHERE conversation_id = $1
          ORDER BY created_at ASC, id ASC",
@@ -205,7 +219,6 @@ async fn get_conversation(
                 conversation_id: turn.conversation_id,
                 parent_turn_id: turn.parent_turn_id,
                 role: turn.role,
-                system_prompt: turn.system_prompt,
                 model_id: turn.model_id,
                 created_at: turn.created_at,
                 parts,
@@ -256,22 +269,22 @@ async fn update_conversation(
         ensure_model_exists(&state, model_id).await?;
     }
 
-    // A prompt that is present but blank means "unset", not "no prompt": it
-    // resolves to the default. A prompt that is absent leaves the stored one
-    // alone.
-    let system_prompt = request.system_prompt.as_deref().map(resolve_system_prompt);
+    // The prompt is the conversation's system turn, so changing it edits that
+    // turn. It is the one turn that is not append-only: it is a setting, not
+    // something that was said.
+    if let Some(prompt) = &request.system_prompt {
+        set_system_prompt(&state, &id, &resolve_system_prompt(prompt)).await?;
+    }
 
     sqlx::query(
         "UPDATE conversations
          SET title = COALESCE($2, title),
-             system_prompt = COALESCE($3, system_prompt),
-             model_id = COALESCE($4, model_id),
+             model_id = COALESCE($3, model_id),
              updated_at = now()
          WHERE id = $1",
     )
     .bind(&id)
     .bind(request.title)
-    .bind(system_prompt)
     .bind(request.model_id)
     .execute(&state.pool)
     .await?;
@@ -331,7 +344,8 @@ async fn create_message(
         return Ok(Json(existing));
     }
 
-    let is_first_turn = conversation.current_leaf_turn_id.is_none();
+    // The conversation's leaf is its system turn until it has a message.
+    let is_first_turn = conversation.leaf_role.as_deref() == Some("system");
 
     insert_turn_row(
         &state,
@@ -339,7 +353,6 @@ async fn create_message(
         &turn_id,
         conversation.current_leaf_turn_id.clone(),
         "user",
-        &conversation.system_prompt,
         &conversation.model_id,
         &request.content,
     )
@@ -371,7 +384,6 @@ async fn create_message(
         conversation_id: id,
         parent_turn_id: conversation.current_leaf_turn_id,
         role: "user".to_string(),
-        system_prompt: conversation.system_prompt,
         model_id: conversation.model_id,
         created_at: Utc::now(),
         parts: vec![PartDto {
@@ -415,12 +427,12 @@ async fn create_fork(
         ));
     }
 
-    // The fork hangs off the same parent as the turn it forks from. A turn at
-    // the top of the conversation has no parent, so there is nothing above it
-    // to share and no branch to make.
+    // The fork hangs off the same parent as the turn it forks from. Every turn
+    // has a parent now — the conversation's system turn is the root — so
+    // there is always something above to share.
     let Some(parent_turn_id) = forked_from.1 else {
         return Err(ApiError::BadRequest(
-            "the first turn of a conversation cannot be forked".to_string(),
+            "a fork must hang off a turn with a parent".to_string(),
         ));
     };
 
@@ -438,7 +450,6 @@ async fn create_fork(
         &turn_id,
         Some(parent_turn_id.clone()),
         "user",
-        &conversation.system_prompt,
         &conversation.model_id,
         &request.content,
     )
@@ -459,7 +470,6 @@ async fn create_fork(
         conversation_id: id,
         parent_turn_id: Some(parent_turn_id),
         role: "user".to_string(),
-        system_prompt: conversation.system_prompt,
         model_id: conversation.model_id,
         created_at: Utc::now(),
         parts: vec![PartDto {
@@ -519,14 +529,13 @@ async fn insert_turn(
     let mut transaction = state.pool.begin().await?;
 
     sqlx::query(
-        "INSERT INTO turns (id, conversation_id, parent_turn_id, role, system_prompt, model_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO turns (id, conversation_id, parent_turn_id, role, model_id)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&request.turn_id)
     .bind(&id)
     .bind(&request.parent_turn_id)
     .bind(&request.role)
-    .bind(&request.system_prompt)
     .bind(&request.model_id)
     .execute(&mut *transaction)
     .await?;
@@ -577,7 +586,6 @@ async fn insert_turn(
             conversation_id: id,
             parent_turn_id: request.parent_turn_id,
             role: request.role,
-            system_prompt: request.system_prompt,
             model_id: request.model_id,
             created_at: Utc::now(),
             parts,
@@ -588,14 +596,10 @@ async fn insert_turn(
 // --- Helpers ----------------------------------------------------------------
 
 /// Builds the wire representation of a conversation.
-///
-/// Every read of a conversation goes through here, so the system prompt it
-/// reports is the one the conversation actually holds.
 fn conversation_dto(row: &ConversationRow, preview: Option<String>) -> ConversationDto {
     ConversationDto {
         id: row.id.clone(),
         title: row.title.clone(),
-        system_prompt: resolve_system_prompt(&row.system_prompt),
         model_id: row.model_id.clone(),
         current_leaf_turn_id: row.current_leaf_turn_id.clone(),
         created_at: row.created_at,
@@ -610,24 +614,83 @@ async fn load_conversation(
     owner_id: &str,
 ) -> Result<ConversationRow, ApiError> {
     let row = sqlx::query_as::<_, ConversationRow>(
-        "SELECT id, title, system_prompt, model_id, current_leaf_turn_id, created_at, updated_at
-         FROM conversations
-         WHERE id = $1 AND owner_id = $2",
+        "SELECT c.id, c.title, c.model_id, c.current_leaf_turn_id, c.created_at, c.updated_at,
+                t.role AS leaf_role
+         FROM conversations c
+         LEFT JOIN turns t ON t.id = c.current_leaf_turn_id
+         WHERE c.id = $1 AND c.owner_id = $2",
     )
     .bind(id)
     .bind(owner_id)
     .fetch_optional(&state.pool)
     .await?;
 
-    let mut row =
-        row.ok_or_else(|| ApiError::NotFound("conversation not found".to_string()))?;
+    row.ok_or_else(|| ApiError::NotFound("conversation not found".to_string()))
+}
 
-    // Turns snapshot the prompt they were made with, so the snapshot has to be
-    // the resolved one rather than a blank left over from before the default
-    // existed.
-    row.system_prompt = resolve_system_prompt(&row.system_prompt);
+/// Inserts the turn that holds the conversation's system prompt.
+///
+/// It is the root of the tree: every other turn hangs off it, directly or
+/// through the turns above.
+async fn insert_system_turn(
+    state: &AppState,
+    conversation_id: &str,
+    model_id: &str,
+    prompt: &str,
+) -> Result<String, ApiError> {
+    let turn_id = Uuid::new_v4().to_string();
 
-    Ok(row)
+    let mut transaction = state.pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO turns (id, conversation_id, parent_turn_id, role, model_id)
+         VALUES ($1, $2, NULL, 'system', $3)",
+    )
+    .bind(&turn_id)
+    .bind(conversation_id)
+    .bind(model_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO parts (id, turn_id, ordinal, kind, text, data)
+         VALUES ($1, $2, 0, 'text', $3, NULL)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&turn_id)
+    .bind(prompt)
+    .execute(&mut *transaction)
+    .await?;
+
+    transaction.commit().await?;
+
+    Ok(turn_id)
+}
+
+/// Replaces the text of the conversation's system turn.
+///
+/// The system turn is the one turn that is not append-only: it holds a
+/// setting rather than something that was said.
+async fn set_system_prompt(
+    state: &AppState,
+    conversation_id: &str,
+    prompt: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE parts p SET text = $2
+         FROM turns t
+         WHERE p.turn_id = t.id
+           AND t.conversation_id = $1
+           AND t.role = 'system'
+           AND p.kind = 'text'
+           AND p.ordinal = 0",
+    )
+    .bind(conversation_id)
+    .bind(prompt)
+    .execute(&state.pool)
+    .await?;
+
+    Ok(())
 }
 
 /// A turn's role and parent, if it belongs to the conversation.
@@ -670,21 +733,19 @@ async fn insert_turn_row(
     turn_id: &str,
     parent_turn_id: Option<String>,
     role: &str,
-    system_prompt: &str,
     model_id: &str,
     content: &str,
 ) -> Result<(), ApiError> {
     let mut transaction = state.pool.begin().await?;
 
     sqlx::query(
-        "INSERT INTO turns (id, conversation_id, parent_turn_id, role, system_prompt, model_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO turns (id, conversation_id, parent_turn_id, role, model_id)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(turn_id)
     .bind(conversation_id)
     .bind(parent_turn_id)
     .bind(role)
-    .bind(system_prompt)
     .bind(model_id)
     .execute(&mut *transaction)
     .await?;
@@ -711,7 +772,7 @@ async fn load_turn(
     turn_id: &str,
 ) -> Result<Option<TurnDto>, ApiError> {
     let turn = sqlx::query_as::<_, TurnRow>(
-        "SELECT id, conversation_id, parent_turn_id, role, system_prompt, model_id, created_at
+        "SELECT id, conversation_id, parent_turn_id, role, model_id, created_at
          FROM turns
          WHERE id = $1 AND conversation_id = $2",
     )
@@ -739,7 +800,6 @@ async fn load_turn(
         conversation_id: turn.conversation_id,
         parent_turn_id: turn.parent_turn_id,
         role: turn.role,
-        system_prompt: turn.system_prompt,
         model_id: turn.model_id,
         created_at: turn.created_at,
         parts: parts
@@ -776,6 +836,9 @@ async fn default_model(state: &AppState) -> Result<String, ApiError> {
 }
 
 /// The most recent text on the active branch, walking up from the leaf.
+///
+/// The system turn holds the prompt, not something that was said, so it is
+/// never the preview.
 async fn latest_text_preview(
     state: &AppState,
     leaf_turn_id: Option<&str>,
@@ -785,17 +848,17 @@ async fn latest_text_preview(
     };
 
     let preview: Option<String> = sqlx::query_scalar(
-        "WITH RECURSIVE path(id, parent_turn_id, depth) AS (
-             SELECT id, parent_turn_id, 0 FROM turns WHERE id = $1
+        "WITH RECURSIVE path(id, parent_turn_id, depth, role) AS (
+             SELECT id, parent_turn_id, 0, role FROM turns WHERE id = $1
              UNION ALL
-             SELECT t.id, t.parent_turn_id, path.depth + 1
+             SELECT t.id, t.parent_turn_id, path.depth + 1, t.role
              FROM turns t
              JOIN path ON t.id = path.parent_turn_id
          )
          SELECT p.text
          FROM parts p
          JOIN path ON path.id = p.turn_id
-         WHERE p.kind = 'text' AND p.text IS NOT NULL
+         WHERE p.kind = 'text' AND p.text IS NOT NULL AND path.role <> 'system'
          ORDER BY path.depth ASC, p.ordinal DESC
          LIMIT 1",
     )
