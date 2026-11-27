@@ -42,6 +42,16 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     println!("\nconversation: {}", conversation.id);
 
+    // A conversation created without a prompt holds the default one, not a
+    // blank prompt.
+    println!("system prompt: {:?}", conversation.system_prompt);
+    if conversation.system_prompt != "You are a helpful assistant" {
+        anyhow::bail!(
+            "expected the default system prompt, got {:?}",
+            conversation.system_prompt
+        );
+    }
+
     let prompt = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "What is 2+3? Use the sum tool.".to_string());
@@ -136,6 +146,39 @@ async fn main() -> anyhow::Result<()> {
     println!("\nactive path:");
     for turn in &after.path {
         println!("  {:<7} {}", turn.role, turn.id);
+    }
+
+    // A fork starts from something the user said, so forking from the agent's
+    // reply is refused.
+    let agent_turn = after
+        .path
+        .iter()
+        .find(|turn| turn.role == "agent")
+        .map(|turn| turn.id.clone())
+        .expect("the conversation has an agent turn");
+
+    match state
+        .server
+        .post_fork(
+            &conversation.id,
+            &agent_turn,
+            "try that again",
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+    {
+        Ok(_) => anyhow::bail!("forking from an agent turn was accepted"),
+        Err(error) => println!("\nfork from an agent turn: refused — {error}"),
+    }
+
+    // Deleting the conversation takes it out of the list and out of reach.
+    let deleted_id = conversation.id.clone();
+    state.server.delete_conversation(&deleted_id).await?;
+    println!("\ndeleted {deleted_id}");
+
+    match state.server.get_conversation(&deleted_id).await {
+        Ok(_) => anyhow::bail!("the conversation was still readable after being deleted"),
+        Err(error) => println!("the conversation is gone: {error}"),
     }
 
     Ok(())
