@@ -36,6 +36,10 @@ _Avoid_: Truncation, Pruning, Deletion
 The LLM-driven participant that produces turns and decides which tools to call.
 _Avoid_: Assistant, Bot, Model
 
+**Agent's view**:
+What the agent is given of a branch on a run: the turns it still fits, and the summary standing in for the turns below them. It is shorter than the branch whenever the branch has been compacted, and the two can disagree.
+_Avoid_: Context, History, Prompt
+
 **Tool**:
 A named capability the agent may invoke during a turn. Always runs without approval in this demo.
 _Avoid_: Function, Command, Action

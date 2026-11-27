@@ -224,6 +224,8 @@ A model's context window is finite, so a branch that has grown past it cannot be
 
 **A summary that cannot be written fails the run**, and the failure is recorded as an agent turn like any other.
 
+**The user is told while it happens.** A summary takes a few seconds to write, and the silence would otherwise read as a hang, so the app says so: `CompactionStarted` opens the notice and `CompactionFinished` closes it. The notice names what is being shortened — the agent's view of the branch, not the conversation, which is unchanged — and it belongs to the conversation being compacted, so it is never shown over another one. The retry is a second occasion with a different cause: the provider refused the request as too long, so the notice says that rather than repeating itself.
+
 ### 4.5 Tools
 
 | Tool | Purpose |
@@ -313,7 +315,7 @@ src/
 
 ### 5.1 Adapter
 
-`sendMessage` returns a `ReadableStream<ChatMessageChunk>` — MUI's contract; there is no async-iterable support. The stream's `start` creates a `Channel<AgentEvent>`, wires `onmessage` to `mapEvents`, and invokes `send_message`; `cancel` invokes `cancel_run`.
+`sendMessage` returns a `ReadableStream<ChatMessageChunk>` — MUI's contract; there is no async-iterable support. The stream's `start` creates a `Channel<AgentEvent>`, wires `onmessage` to `mapEvents`, and invokes `send_message`; `cancel` invokes `cancel_run`. The compaction events are taken out of that stream before it reaches `mapEvents`: they are a note for the user rather than part of the message, and the summary is not a turn.
 
 The user message id the runtime generated is passed through to Tauri so the persisted turn and the rendered message share one id.
 
@@ -322,7 +324,7 @@ The user message id the runtime generated is passed through to Tauri so the pers
 | AgentEvent | MUI chunk |
 |---|---|
 | `RunStarted` | `start` |
-| `Compacting` | none — it is a note for the user, not part of the message |
+| `CompactionStarted` / `CompactionFinished` | none — they are a note for the user, not part of the message |
 | `ReasoningDelta` | `reasoning-start` / `reasoning-delta` / `reasoning-end` |
 | `TextDelta` | `text-start` / `text-delta` / `text-end` |
 | `ToolCall` | `tool-input-start` (`dynamic: true`) + `tool-input-available` |
@@ -359,6 +361,8 @@ A fork replaces the turn it forks from, so the branch point is the turn *above* 
 **The system turn is not a message.** The prompt is a setting, and the settings panel shows it; the transcript skips it, so the conversation starts with what was said rather than with how the agent was told to behave.
 
 **A summary marks where the agent's view was shortened.** The turn a summary covers through carries a `data-summary` part that renders a divider: *"the turns above were summarised for the agent"*. The marker sits where the branch switcher sits — the boundary carries the marker — because a loss the user cannot see is a loss they cannot account for. While the summary is being written, the composer says so: the call takes a few seconds, and the silence would otherwise read as a hang.
+
+**The composer's notice lives in the toolbar.** MUI's `composerHelperText` slot is the obvious home for it, and it is not rendered at all in the `compact` variant the app uses — the compact composer returns before it reaches the helper text. So the notice goes in `slots.composerToolbar` instead, the row under the input that is rendered in every variant, and it is carried to it through a context rather than through a slot prop, because a slot component has to keep the same identity across renders or the composer loses focus. The pending fork is announced the same way. `pnpm run check:composer` renders the composer and reads the notice back out of the markup, because a notice in a slot the variant does not render is a notice that is never seen.
 
 A fork abandons its branch the moment it is sent, so the forked turn and its reply leave the transcript as the fork goes out, rather than after the agent has finished answering.
 

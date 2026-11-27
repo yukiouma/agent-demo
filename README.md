@@ -93,7 +93,7 @@ Turns are append-only, with one exception: the system turn holds a setting rathe
 
 Every conversation holds a system prompt. A request that gives none, or gives a blank one, gets the default — `You are a helpful assistant`. The prompt is the conversation's system turn, which is the root of its tree: every other turn hangs off it. It is a setting rather than a message, so the settings panel is where you edit it, not the conversation.
 
-**A long conversation is compacted for the agent.** A model's context window is finite, so when a branch no longer fits it, the app gives the agent a summary of the branch's older turns in place of those turns, and marks the point in the transcript where that happened. The conversation itself is unchanged: the turns a summary covers are still there, still shown, and still forkable. The window is a per-model setting, so lowering `context_window` on a model's row is how the path is exercised. See [adr/0005](docs/adr/0005-the-agents-view-of-a-branch-is-compacted.md).
+**A long conversation is compacted for the agent.** A model's context window is finite, so when a branch no longer fits it, the app gives the agent a summary of the branch's older turns in place of those turns, and marks the point in the transcript where that happened. The conversation itself is unchanged: the turns a summary covers are still there, still shown, and still forkable. The user is told while it happens — the summary takes a few seconds to write, and the silence would otherwise read as a hang. The window is a per-model setting, so lowering `context_window` on a model's row is how the path is exercised. See [adr/0005](docs/adr/0005-the-agents-view-of-a-branch-is-compacted.md).
 
 ## Checking it works
 
@@ -109,4 +109,7 @@ cargo run -p agent-demo --example end_to_end -- "What is 2+3? Use the sum tool."
 
 # The translations the live UI depends on.
 pnpm run check:mapping
+
+# The composer, and what it says while the app works on the user's behalf.
+pnpm run check:composer
 ```

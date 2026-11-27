@@ -23,6 +23,8 @@ The window belongs to the model: `models.context_window` says how many tokens th
 
 The transcript and the agent's view can disagree. A marker on the turn the summary covers through says so, in the same place the branch switcher sits: the boundary carries the marker.
 
+The user is told while the agent's view is being shortened, not only afterwards. A summary takes a few seconds to write, and the silence would otherwise read as a hang. What the notice says is that the agent's view is being shortened, not that the conversation is: the conversation is not shortened, and a notice claiming otherwise would be the same loss in the other direction.
+
 The size of the branch is measured, not guessed. The provider reports `usage.input_tokens` on every response and rig surfaces it, so the size of the previous request is known exactly; what that leaves over — the tool schemas and the tokeniser's slack — is measured once and carried forward. The provider's own refusal ("maximum context length is 262144 tokens") is the net under all of it: a request that turns out to be too long is caught, compacted, and retried.
 
 A run that overflows part-way is only retried when no tool has run yet: the tool would run again, and the task it started would run twice.
