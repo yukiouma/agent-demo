@@ -392,7 +392,7 @@ depends on, so both processes read the file the same way.
 ## 9. Out of scope
 
 - Real Anthropic API support (deliberately, per [adr/0002](adr/0002-ollama-serves-the-anthropic-messages-api.md)).
-- Editing or deleting individual turns. A conversation can be deleted, and its turns go with it, but no turn is ever removed on its own.
+- Editing or deleting individual turns, other than the system turn's prompt. A conversation can be deleted, and its turns go with it, but no turn is ever removed on its own.
 - Tool approval UI — every tool runs automatically, per the draft.
 - Persisted background tasks.
 - Multiple users beyond the seeded `demo` account.
