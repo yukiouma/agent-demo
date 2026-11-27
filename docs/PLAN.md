@@ -43,7 +43,7 @@ The LLM is Ollama, reached through its Anthropic-compatible `POST /v1/messages` 
 
 Single migration, `server/migrations/0001_init.sql`, applied by `sqlx::migrate!` at startup. The migration creates **tables only** — the `agent_demo` database already exists and is used as-is; nothing in the server creates or drops a database.
 
-A second migration, `server/migrations/0002_default_system_prompt.sql`, gives every conversation a system prompt: it sets the column default and backfills the conversations that hold a blank one. A third, `server/migrations/0003_system_prompt_is_the_root_turn.sql`, moves the prompt out of the conversation row and into the tree.
+A second migration, `server/migrations/0002_default_system_prompt.sql`, gives every conversation a system prompt: it sets the column default and backfills the conversations that hold a blank one. A third, `server/migrations/0003_system_prompt_is_the_root_turn.sql`, moves the prompt out of the conversation row and into the tree. A fourth, `server/migrations/0004_compaction.sql`, adds the model's context window and the summaries.
 
 ```sql
 CREATE TABLE users (
@@ -56,6 +56,7 @@ CREATE TABLE users (
 CREATE TABLE models (
     id            TEXT PRIMARY KEY,          -- 'gpt-oss:20b'
     display_name  TEXT NOT NULL,
+    context_window INT,                      -- tokens the model holds at once
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -88,6 +89,15 @@ CREATE TABLE parts (
     UNIQUE (turn_id, ordinal)
 );
 
+CREATE TABLE summaries (
+    id              TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    upto_turn_id    TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    text            TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (conversation_id, upto_turn_id)
+);
+
 ALTER TABLE conversations
     ADD CONSTRAINT conversations_current_leaf_fk
     FOREIGN KEY (current_leaf_turn_id) REFERENCES turns(id);
@@ -95,6 +105,7 @@ ALTER TABLE conversations
 CREATE INDEX turns_conversation_idx  ON turns (conversation_id);
 CREATE INDEX turns_parent_idx        ON turns (parent_turn_id);
 CREATE INDEX parts_turn_idx          ON parts (turn_id, ordinal);
+CREATE INDEX summaries_conversation_idx ON summaries (conversation_id);
 ```
 
 **Seed** (same migration, idempotent): user `demo` / `000000` with a fixed id; models `gpt-oss:20b` and `qwen3:32b`.
@@ -197,7 +208,23 @@ parts: [text "let me look", tool_call sum, tool_result 5, text "the answer is 5"
 
 **Reasoning parts are displayed but not replayed** — they are not sent back to the model, which keeps prior thinking out of the context and avoids the signed-thinking-block problem.
 
-### 4.4 Tools
+### 4.4 Compaction
+
+A model's context window is finite, so a branch that has grown past it cannot be sent whole. The **agent's view** of the branch is shortened instead: the older turns are replaced by a **summary**, and the turns themselves are left alone ([adr/0005](adr/0005-the-agents-view-of-a-branch-is-compacted.md)).
+
+**The window belongs to the model.** `models.context_window` says how many tokens it holds at once, and the branch is measured against it. Nothing else knows the number — the provider's model list carries ids only, and rig's catalogue knows the Claude models and a few Ollama ones but not the model this app talks to — so a model it does not know gets a conservative 32,768.
+
+**The size of the branch is measured, not guessed.** rig has no tokeniser, but the provider reports `usage.input_tokens` on every response and rig surfaces it: the first completion call of a run is the request the branch was sent in, so its input is the size of the branch as the model saw it. What that leaves over — the tool schemas and the tokeniser's slack — is measured once and carried forward in the app's memory. The estimate itself is `characters ÷ 4`.
+
+**The plan** (`src-tauri/src/compact.rs`) is: send the branch whole if it fits; otherwise use the least compaction that fits, which is the shallowest summary whose remainder fits; otherwise seal the oldest turns until what is left fits alongside the summary that will stand in for them. The cut always lands between whole turns, so a tool call is never orphaned from its result.
+
+**The summary** is written by the conversation's own model, as a second system message, so that it rides with the preamble in the provider's `system` array. It is stored in `summaries`, keyed by the turn it covers through, and returned with the conversation.
+
+**The provider's refusal is the net.** A request that turns out to be too long is caught, compacted harder and retried once. The retry only happens when no tool has run: the tool would run again, and the task it started would run twice.
+
+**A summary that cannot be written fails the run**, and the failure is recorded as an agent turn like any other.
+
+### 4.5 Tools
 
 | Tool | Purpose |
 |---|---|
@@ -213,11 +240,11 @@ All run without approval, per the draft.
 
 `spawn_subagent` builds a second agent with the same model but **without** `spawn_subagent` in its toolset — that is how "sub-agents cannot create sub-agents" is enforced. It runs to completion and returns the final answer plus a summary of the tool calls it made, so nothing the sub-agent did is silently dropped.
 
-### 4.5 Tasks
+### 4.6 Tasks
 
 In-memory registry in the Tauri process (`Mutex<HashMap<String, TaskEntry>>`); a task is a `tokio::spawn`. App-defined kinds: `sleep` (ms, message) and `count_primes` (limit). `check_task` waits up to ~2 s before answering `running`, so a model polling in a loop does not spin.
 
-### 4.6 IPC protocol
+### 4.7 IPC protocol
 
 Rust emits a domain event enum over the Tauri `Channel`; the frontend maps it to MUI chunks (see §5.2).
 
@@ -240,7 +267,7 @@ Blocks open and close explicitly rather than being inferred from the kind of the
 next delta: a reply can contain two text blocks in a row, and inferring the
 boundary from the next delta would silently merge them.
 
-### 4.7 Command surface
+### 4.8 Command surface
 
 ```
 login(username, password)                  → UserDto
@@ -295,13 +322,14 @@ The user message id the runtime generated is passed through to Tauri so the pers
 | AgentEvent | MUI chunk |
 |---|---|
 | `RunStarted` | `start` |
+| `Compacting` | none — it is a note for the user, not part of the message |
 | `ReasoningDelta` | `reasoning-start` / `reasoning-delta` / `reasoning-end` |
 | `TextDelta` | `text-start` / `text-delta` / `text-end` |
 | `ToolCall` | `tool-input-start` (`dynamic: true`) + `tool-input-available` |
 | `ToolResult` | `tool-output-available` |
 | `RunFinished` | `finish` (always emitted — without it the message ends in `status: 'error'`) |
 
-`mapEvents` keeps a small amount of state to know when a text or reasoning block opens and closes.
+`mapEvents` keeps a small amount of state to know when a text or reasoning block opens and closes. A run that is retried after a compaction announces itself again, and the second `start` is dropped: the message it belongs to is already open.
 
 ### 5.3 Agent-style rendering
 
@@ -329,6 +357,8 @@ A fork replaces the turn it forks from, so the branch point is the turn *above* 
 **The transcript is the server's branch, not the runtime's message list.** MUI's runtime keeps a list of its own — whatever was on screen, plus whatever is being sent now — and it does not know that a fork abandoned the branch the turns came from. So the transcript is built from two pieces: the branch the server says is active, and the turns the server has not seen yet (the one being sent and the reply being streamed). The runtime's list is only mined for those unsaved turns; everything in it that the server knows about is either already on the branch or belongs to a branch that was left behind.
 
 **The system turn is not a message.** The prompt is a setting, and the settings panel shows it; the transcript skips it, so the conversation starts with what was said rather than with how the agent was told to behave.
+
+**A summary marks where the agent's view was shortened.** The turn a summary covers through carries a `data-summary` part that renders a divider: *"the turns above were summarised for the agent"*. The marker sits where the branch switcher sits — the boundary carries the marker — because a loss the user cannot see is a loss they cannot account for. While the summary is being written, the composer says so: the call takes a few seconds, and the silence would otherwise read as a hang.
 
 A fork abandons its branch the moment it is sent, so the forked turn and its reply leave the transcript as the fork goes out, rather than after the agent has finished answering.
 
@@ -385,6 +415,7 @@ depends on, so both processes read the file the same way.
 - **Ollama ignores authentication.** The token in `.env` is inert; the app will work with any value.
 - **The provider tolerates consecutive same-role messages.** Replaying tool history produces `assistant → user(tool_result) → assistant`. Verified against Ollama's Anthropic-compatible endpoint (HTTP 200). A move to the real Anthropic API would require merging same-role messages when building the prompt. A forked path does not add to this: a fork replaces the turn it forks from, so the model never sees the original question and its replacement one after another.
 - **Reasoning is not replayed to the model** — displayed only.
+- **A run that overflows part-way is not compacted mid-run.** It is retried with a shorter branch only when no tool has run yet: the tool would run again, and the task it started would run twice.
 - **Tasks do not survive quitting the app** ([adr/0004](adr/0004-background-tasks-run-in-the-desktop-app.md)); their results do, because they are persisted as parts of the turn.
 - **The model catalogue is hand-seeded**, not synced from Ollama's `/v1/models`. Adding a model is one row.
 - **Local model latency is the dominant UX factor**: ~7.3 s per short turn on `gpt-oss:20b`, ~12 s on `qwen3:32b`.

@@ -24,6 +24,14 @@ _Avoid_: Branch, Clone, Copy, Edit
 A root-to-leaf chain of turns within a conversation. A conversation may hold several; exactly one is active at a time.
 _Avoid_: Path, Lineage, Thread
 
+**Summary**:
+The agent's account of the turns below a point on a branch, given to it in place of those turns when the branch no longer fits the model's context window. It is derived from the turns it covers and is not a turn of its own; those turns stay in the conversation.
+_Avoid_: Digest, Condensation, Synopsis
+
+**Compaction**:
+Shortening the agent's view of a branch by replacing its older turns with a summary. The conversation itself is unchanged.
+_Avoid_: Truncation, Pruning, Deletion
+
 **Agent**:
 The LLM-driven participant that produces turns and decides which tools to call.
 _Avoid_: Assistant, Bot, Model

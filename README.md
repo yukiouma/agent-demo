@@ -93,6 +93,8 @@ Turns are append-only, with one exception: the system turn holds a setting rathe
 
 Every conversation holds a system prompt. A request that gives none, or gives a blank one, gets the default — `You are a helpful assistant`. The prompt is the conversation's system turn, which is the root of its tree: every other turn hangs off it. It is a setting rather than a message, so the settings panel is where you edit it, not the conversation.
 
+**A long conversation is compacted for the agent.** A model's context window is finite, so when a branch no longer fits it, the app gives the agent a summary of the branch's older turns in place of those turns, and marks the point in the transcript where that happened. The conversation itself is unchanged: the turns a summary covers are still there, still shown, and still forkable. The window is a per-model setting, so lowering `context_window` on a model's row is how the path is exercised. See [adr/0005](docs/adr/0005-the-agents-view-of-a-branch-is-compacted.md).
+
 ## Checking it works
 
 ```sh
@@ -100,7 +102,9 @@ Every conversation holds a system prompt. A request that gives none, or gives a 
 cargo run -p agent-demo --example agent_smoke -- "What is 2+3? Use the sum tool."
 
 # The whole desktop-app path: sign in, open a conversation, send a message,
-# run the agent, save its reply, then fork the branch.
+# run the agent, save its reply, then fork the branch. It also lowers the
+# model's context window so that the branch is compacted, and checks that
+# the summary is written and the turns it covers are left alone.
 cargo run -p agent-demo --example end_to_end -- "What is 2+3? Use the sum tool."
 
 # The translations the live UI depends on.
