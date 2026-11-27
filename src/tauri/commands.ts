@@ -90,6 +90,9 @@ export const updateConversation = (
 export const switchBranch = (conversationId: string, leafTurnId: string) =>
   invoke<Conversation>('switch_branch', { conversationId, leafTurnId });
 
+export const deleteConversation = (id: string) =>
+  invoke<void>('delete_conversation', { id });
+
 export const sendMessage = (
   conversationId: string,
   content: string,

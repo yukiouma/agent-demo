@@ -264,4 +264,24 @@ impl ServerClient {
         )
         .await
     }
+
+    /// Deletes a conversation and everything in it.
+    ///
+    /// The reply is a 204 with no body, so this does not go through `send`.
+    pub async fn delete_conversation(&self, id: &str) -> anyhow::Result<()> {
+        let response = self
+            .request(Method::DELETE, &format!("/conversations/{id}"))
+            .send()
+            .await
+            .with_context(|| "delete conversation: could not reach the server")?;
+
+        let status = response.status();
+
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!("delete conversation: server returned {status}: {body}");
+        }
+
+        Ok(())
+    }
 }

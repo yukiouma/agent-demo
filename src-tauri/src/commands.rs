@@ -141,6 +141,21 @@ pub fn cancel_run(state: State<'_, AppState>, conversation_id: String) {
     state.cancel_run(&conversation_id);
 }
 
+/// Deletes a conversation and everything in it.
+///
+/// A run in flight is stopped first. Its reply is written to the conversation
+/// when it finishes, and a conversation that no longer exists cannot hold it.
+#[tauri::command]
+pub async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.cancel_run(&id);
+
+    state
+        .server
+        .delete_conversation(&id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Turns a Tauri channel into an event sink.
 fn channel_sink(on_event: Channel<AgentEvent>) -> EventSink {
     std::sync::Arc::new(move |event| {

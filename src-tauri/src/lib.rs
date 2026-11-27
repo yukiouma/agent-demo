@@ -29,6 +29,7 @@ pub fn run() {
             commands::create_conversation,
             commands::get_conversation,
             commands::update_conversation,
+            commands::delete_conversation,
             commands::switch_branch,
             commands::send_message,
             commands::fork_message,
