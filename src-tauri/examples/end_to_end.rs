@@ -12,6 +12,7 @@ use agent_demo_lib::commands::run_turn;
 use agent_demo_lib::config::Config;
 use agent_demo_lib::events::AgentEvent;
 use agent_demo_lib::state::AppState;
+use server::config::Config as ServerConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -20,6 +21,9 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     let server = ServerClient::new(config.server_url.clone());
     let state = AppState::new(config, server);
+
+    // The server owns the database, and the catalogue is in it.
+    let database_url = ServerConfig::from_env()?.database_url;
 
     println!("server: {}", state.config.server_url);
 
@@ -248,6 +252,164 @@ async fn main() -> anyhow::Result<()> {
         Ok(_) => anyhow::bail!("the conversation was still readable after being deleted"),
         Err(error) => println!("the conversation is gone: {error}"),
     }
+
+    // --- compaction ---------------------------------------------------------
+    //
+    // A branch is compacted when it no longer fits the model's context
+    // window. The window belongs to the model, so the check lowers it for as
+    // long as it runs: a conversation that would take a megabyte of text to
+    // overflow a 262k window is not one an example can write.
+    println!("\n\n--- compaction ---");
+
+    let model_id = conversation.model_id.clone();
+    let original_window = models
+        .iter()
+        .find(|model| model.id == model_id)
+        .and_then(|model| model.context_window);
+
+    set_context_window(&database_url, &model_id, Some(8_192)).await?;
+    println!("window lowered to 8192");
+
+    // The check runs in a block of its own, so that the window goes back to
+    // what it was even when the check fails. A lowered window left behind
+    // would make the next run of this example start from the wrong place.
+    let check = async {
+        let compacted = state
+            .server
+            .create_conversation(
+                Some("Compaction check".to_string()),
+                None,
+                Some(model_id.clone()),
+            )
+            .await?;
+
+        // The first message is long enough that the agent's reply to it, and
+        // the message after that, no longer fit the window. The ones after
+        // it are short, so that the branch crosses the line rather than
+        // jumping over it: the app compacts what does not fit, and the
+        // request it sends is legal either way.
+        let mut messages = vec![message_of_length("The first question.", 9_600)];
+
+        for index in 1..6 {
+            messages.push(message_of_length(
+                &format!("The question number {index}."),
+                1_000,
+            ));
+        }
+
+        for (index, message) in messages.iter().enumerate() {
+            println!("\n--- compaction run {} ---", index + 1);
+
+            let compaction_sink: EventSink = Arc::new(|event| match event {
+                AgentEvent::Compacting => eprintln!("[compacting the conversation]"),
+                AgentEvent::TextDelta { text } => print!("{text}"),
+                AgentEvent::Error { message } => eprintln!("[error] {message}"),
+                _ => {}
+            });
+
+            run_turn(
+                &state,
+                compacted.id.clone(),
+                None,
+                message.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                compaction_sink,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("compaction run failed: {error}"))?;
+
+            // The branch is compacted as soon as it no longer fits, so there
+            // is no need to keep talking to it.
+            let compacted_already = state
+                .server
+                .get_conversation(&compacted.id)
+                .await?
+                .summaries
+                .is_empty();
+
+            if !compacted_already {
+                break;
+            }
+        }
+
+        let after_compaction = state.server.get_conversation(&compacted.id).await?;
+
+        if after_compaction.summaries.is_empty() {
+            anyhow::bail!("the branch was compacted, but no summary was written");
+        }
+
+        let summary = &after_compaction.summaries[0];
+
+        println!("\nsummary of {} turns:", summary.upto_turn_id);
+        println!("{}", summary.text);
+
+        if !after_compaction.path.iter().any(|turn| turn.role == "agent") {
+            anyhow::bail!("the agent did not answer after the branch was compacted");
+        }
+
+        // The turns a summary covers are still there: a summary is the
+        // agent's view of them, not a replacement for them.
+        if !after_compaction
+            .path
+            .iter()
+            .any(|turn| turn.id == summary.upto_turn_id)
+        {
+            anyhow::bail!("the turn the summary covers is no longer in the branch");
+        }
+
+        state.server.delete_conversation(&compacted.id).await?;
+
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    // The window goes back to what it was.
+    set_context_window(&database_url, &model_id, original_window).await?;
+    println!("\nwindow restored to {original_window:?}");
+
+    check?;
+
+    Ok(())
+}
+
+/// A message of about the given number of characters.
+///
+/// The content does not matter: what matters is how much of the window it
+/// takes up.
+fn message_of_length(topic: &str, length: usize) -> String {
+    let body = "Please explain in detail how the pieces of this fit together, \
+                and why each of them matters. ";
+
+    let mut message = format!("{topic} ");
+
+    while message.len() < length {
+        message.push_str(body);
+    }
+
+    message
+}
+
+/// Sets the model's context window.
+///
+/// The window is a per-model setting, and lowering it is how compaction is
+/// exercised.
+async fn set_context_window(
+    database_url: &str,
+    model_id: &str,
+    window: Option<i32>,
+) -> anyhow::Result<()> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(database_url)
+        .await?;
+
+    sqlx::query("UPDATE models SET context_window = $2 WHERE id = $1")
+        .bind(model_id)
+        .bind(window)
+        .execute(&pool)
+        .await?;
+
+    pool.close().await;
 
     Ok(())
 }

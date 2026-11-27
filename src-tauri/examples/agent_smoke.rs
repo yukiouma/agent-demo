@@ -25,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
 
     let sink: EventSink = Arc::new(|event| match event {
         AgentEvent::RunStarted { turn_id } => eprintln!("[run {turn_id}]"),
+        AgentEvent::Compacting => eprintln!("[compacting the conversation]"),
         AgentEvent::BlockStarted { kind } => eprintln!("[{kind} start]"),
         AgentEvent::ReasoningDelta { text } => eprint!("[thinking] {text}"),
         AgentEvent::TextDelta { text } => print!("{text}"),
@@ -67,6 +68,12 @@ async fn main() -> anyhow::Result<()> {
         println!("  {:<12} {}", part.kind, body);
     }
     println!("status: {}", outcome.status);
+
+    // The caller decides what to do about a failure, so the error is
+    // reported here rather than streamed.
+    if let Some(error) = &outcome.error {
+        eprintln!("[error] {error}");
+    }
 
     Ok(())
 }
