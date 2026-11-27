@@ -34,6 +34,7 @@ import { createAdapter } from './adapter';
 import { buildBranches, toMessageParts } from './mapParts';
 import type { Branches } from './mapParts';
 import { branchAbove, forConversation, unsavedTurns } from './transcript';
+import { systemPromptOf } from './mapParts';
 import {
   BranchSwitcher,
   ChatActionsProvider,
@@ -54,10 +55,20 @@ function buildMessages(path: Turn[], branches: Branches): ChatMessage[] {
   return path.map((turn) => ({
     id: turn.id,
     conversationId: turn.conversation_id,
-    role: turn.role === 'agent' ? ('assistant' as const) : ('user' as const),
+    role:
+      turn.role === 'agent'
+        ? ('assistant' as const)
+        : turn.role === 'system'
+          ? ('system' as const)
+          : ('user' as const),
     status: 'sent' as const,
     createdAt: turn.created_at,
-    author: turn.role === 'agent' ? agentUser : youUser,
+    author:
+      turn.role === 'agent'
+        ? agentUser
+        : turn.role === 'user'
+          ? youUser
+          : undefined,
     parts: toMessageParts(turn, branches[turn.id]),
   }));
 }
@@ -356,6 +367,10 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
     (conversation) => conversation.id === activeId,
   );
 
+  // The prompt is the conversation's system turn, which is the root of the
+  // tree the transcript shows.
+  const systemPrompt = systemPromptOf(path);
+
   const messages = React.useMemo(
     () => [...buildMessages(path, branches), ...live],
     [path, branches, live],
@@ -477,14 +492,14 @@ export default function ChatView({ user, onLogout }: ChatViewProps) {
               size="small"
               multiline
               minRows={4}
-              defaultValue={active.system_prompt}
+              defaultValue={systemPrompt}
               // The key carries the stored prompt, so that clearing the field
               // and having the server resolve it back to the default shows the
               // default again rather than leaving the cleared text on screen.
-              key={`${active.id}-prompt-${active.system_prompt}`}
+              key={`${active.id}-prompt-${systemPrompt}`}
               helperText="Applies to turns made from now on."
               onBlur={(event) => {
-                if (event.target.value !== active.system_prompt) {
+                if (event.target.value !== systemPrompt) {
                   void handleSettings({ system_prompt: event.target.value });
                 }
               }}

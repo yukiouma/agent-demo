@@ -9,7 +9,7 @@
  */
 
 import { ChunkMapper } from '../src/chat/mapEvents';
-import { buildBranches, toMessageParts } from '../src/chat/mapParts';
+import { buildBranches, systemPromptOf, toMessageParts } from '../src/chat/mapParts';
 import type { BranchData } from '../src/chat/mapParts';
 import { branchAbove, forConversation, unsavedTurns } from '../src/chat/transcript';
 import type { AgentEvent } from '../src/tauri/events';
@@ -119,7 +119,6 @@ const turn: Turn = {
   conversation_id: 'c-1',
   parent_turn_id: null,
   role: 'agent',
-  system_prompt: '',
   model_id: 'gpt-oss:20b',
   created_at: '2026-01-01T00:00:00.000Z',
   parts: [
@@ -167,7 +166,7 @@ console.log('\nturns -> branches');
 // original reply.
 function stubTurn(
   id: string,
-  role: 'user' | 'agent',
+  role: 'system' | 'user' | 'agent',
   parent: string | null,
   text: string,
 ): Turn {
@@ -176,59 +175,60 @@ function stubTurn(
     conversation_id: 'c-1',
     parent_turn_id: parent,
     role,
-    system_prompt: '',
     model_id: 'gpt-oss:20b',
     created_at: '2026-01-01T00:00:00.000Z',
     parts: [{ id: `${id}-p1`, turn_id: id, ordinal: 0, kind: 'text', text, data: null }],
   };
 }
 
-const u1 = stubTurn('u1', 'user', null, 'add up 2 and 3');
+const system = stubTurn('sys', 'system', null, 'You are a helpful assistant');
+const u1 = stubTurn('u1', 'user', 'sys', 'add up 2 and 3');
 const a1 = stubTurn('a1', 'agent', 'u1', 'the answer is 5');
-const u2 = stubTurn('u2', 'user', 'u1', 'actually, add up 2 and 4');
+// The fork takes the place of the turn it forks from, so it is its sibling:
+// both hang off the system turn, which is the branch point.
+const u2 = stubTurn('u2', 'user', 'sys', 'actually, add up 2 and 4');
 const a2 = stubTurn('a2', 'agent', 'u2', 'the answer is 6');
 
 const forked: ConversationDetail = {
   conversation: {
     id: 'c-1',
     title: 'add up',
-    system_prompt: 'You are a helpful assistant',
     model_id: 'gpt-oss:20b',
     current_leaf_turn_id: 'a2',
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z',
     preview: 'the answer is 6',
   },
-  turns: [u1, a1, u2, a2],
-  path: [u1, u2, a2],
+  turns: [system, u1, a1, u2, a2],
+  path: [system, u2, a2],
 };
 
 const branches = buildBranches(forked);
 
 check(
   'the branch point lists both branches',
-  branches.u1?.length === 2,
+  branches.sys?.length === 2,
   branches,
 );
 
 check(
   'the branch the user is on is the active one',
-  branches.u1?.find((option) => option.turnId === 'a2')?.active === true &&
-    branches.u1?.find((option) => option.turnId === 'a1')?.active === false,
-  branches.u1,
+  branches.sys?.find((option) => option.turnId === 'a2')?.active === true &&
+    branches.sys?.find((option) => option.turnId === 'a1')?.active === false,
+  branches.sys,
 );
 
 check(
   'a branch is labelled by the turn it starts at',
-  branches.u1?.find((option) => option.turnId === 'a2')?.label === 'actually, add up 2 and 4',
-  branches.u1,
+  branches.sys?.find((option) => option.turnId === 'a2')?.label === 'actually, add up 2 and 4',
+  branches.sys,
 );
 
 check(
   'a branch is identified by its leaf, not by the turn it starts at',
-  branches.u1?.find((option) => option.label === 'actually, add up 2 and 4')?.turnId === 'a2' &&
-    branches.u1?.find((option) => option.label === 'the answer is 5')?.turnId === 'a1',
-  branches.u1,
+  branches.sys?.find((option) => option.label === 'actually, add up 2 and 4')?.turnId === 'a2' &&
+    branches.sys?.find((option) => option.label === 'add up 2 and 3')?.turnId === 'a1',
+  branches.sys,
 );
 
 check(
@@ -237,9 +237,23 @@ check(
   branches,
 );
 
+console.log('\nthe system prompt');
+
+check(
+  'the prompt is the text of the system turn',
+  systemPromptOf(forked.path) === 'You are a helpful assistant',
+  systemPromptOf(forked.path),
+);
+
+check(
+  'a conversation without a system turn has no prompt',
+  systemPromptOf([u1, a1]) === '',
+  systemPromptOf([u1, a1]),
+);
+
 console.log('\nbranch points -> message parts');
 
-const branchParts = toMessageParts(u1, branches.u1);
+const branchParts = toMessageParts(system, branches.sys);
 
 check(
   'the branch point carries the switcher',
@@ -266,23 +280,23 @@ console.log('\nthe transcript shows one branch');
 
 check(
   'a fork takes the place of the turn it forks from',
-  branchAbove([u1, u2, a2], 'u2').map((turn) => turn.id).join() === 'u1',
-  branchAbove([u1, u2, a2], 'u2'),
+  branchAbove([system, u2, a2], 'u2').map((turn) => turn.id).join() === 'sys',
+  branchAbove([system, u2, a2], 'u2'),
 );
 
 check(
   'a fork further down leaves the turns above it',
-  branchAbove([u1, u2, a2], 'a2').map((turn) => turn.id).join() === 'u1,u2',
-  branchAbove([u1, u2, a2], 'a2'),
+  branchAbove([system, u2, a2], 'a2').map((turn) => turn.id).join() === 'sys,u2',
+  branchAbove([system, u2, a2], 'a2'),
 );
 
 check(
-  'forking the first turn leaves nothing behind it',
-  branchAbove([u1, u2, a2], 'u1').length === 0,
-  branchAbove([u1, u2, a2], 'u1'),
+  'forking the first message leaves the system turn behind it',
+  branchAbove([system, u1, a1], 'u1').map((turn) => turn.id).join() === 'sys',
+  branchAbove([system, u1, a1], 'u1'),
 );
 
-const known = new Set([u1.id, a1.id, u2.id, a2.id]);
+const known = new Set([system.id, u1.id, a1.id, u2.id, a2.id]);
 
 const runtimeList = [
   { id: u1.id, role: 'user', conversationId: 'c-1', parts: [] },

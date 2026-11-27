@@ -195,6 +195,25 @@ export function leafOf(turns: Turn[], turnId: string): string {
   return current;
 }
 
+/**
+ * The conversation's system prompt, which is the text of its system turn.
+ *
+ * The prompt is a turn, not a column: it is the root of the conversation's
+ * tree, and every other turn hangs off it.
+ */
+export function systemPromptOf(path: Turn[]): string {
+  const system = path.find((turn) => turn.role === 'system');
+
+  if (!system) {
+    return '';
+  }
+
+  return system.parts
+    .filter((part) => part.kind === 'text')
+    .map((part) => part.text ?? '')
+    .join('\n');
+}
+
 /** A short label for a branch. */
 function describe(turn: Turn): string {
   const text = turn.parts.find((part) => part.kind === 'text')?.text;

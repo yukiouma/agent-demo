@@ -15,7 +15,6 @@ export interface Model {
 export interface Conversation {
   id: string;
   title: string;
-  system_prompt: string;
   model_id: string;
   current_leaf_turn_id: string | null;
   created_at: string;
@@ -38,8 +37,8 @@ export interface Turn {
   id: string;
   conversation_id: string;
   parent_turn_id: string | null;
-  role: 'user' | 'agent';
-  system_prompt: string;
+  /** `system` | `user` | `agent` */
+  role: 'system' | 'user' | 'agent';
   model_id: string;
   created_at: string;
   parts: Part[];
