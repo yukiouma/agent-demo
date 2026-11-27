@@ -98,8 +98,11 @@ pub struct CreateTurnRequest {
 
 #[derive(Deserialize)]
 pub struct ForkRequest {
-    /// The user turn the new branch hangs off.
-    pub parent_turn_id: String,
+    /// The user turn the new branch takes the place of.
+    ///
+    /// The new turn becomes the forked turn's sibling: it shares everything
+    /// above it, and the forked turn and its reply leave the branch.
+    pub fork_from_turn_id: String,
     pub content: String,
     pub turn_id: Option<String>,
 }

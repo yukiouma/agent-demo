@@ -385,8 +385,11 @@ async fn create_message(
     }))
 }
 
-/// Starts a second branch from a user turn. The fork keeps the parent turn and
-/// everything above it; the new turn becomes the new active leaf.
+/// Starts a second branch from a user turn.
+///
+/// The fork takes the place of the turn it forks from: the new turn is that
+/// turn's sibling, so the two share everything above it, and the forked turn
+/// and its reply leave the branch.
 async fn create_fork(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -397,19 +400,29 @@ async fn create_fork(
 
     // A fork starts from something the user said: the glossary defines it as
     // "a second branch from a user turn".
-    match turn_role(&state, &id, &request.parent_turn_id).await? {
-        Some(role) if role == "user" => {}
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "a fork must start from a user turn".to_string(),
-            ));
-        }
+    let forked_from = match turn_role_and_parent(&state, &id, &request.fork_from_turn_id).await? {
+        Some(turn) => turn,
         None => {
             return Err(ApiError::NotFound(
                 "turn not found in this conversation".to_string(),
             ));
         }
+    };
+
+    if forked_from.0 != "user" {
+        return Err(ApiError::BadRequest(
+            "a fork must start from a user turn".to_string(),
+        ));
     }
+
+    // The fork hangs off the same parent as the turn it forks from. A turn at
+    // the top of the conversation has no parent, so there is nothing above it
+    // to share and no branch to make.
+    let Some(parent_turn_id) = forked_from.1 else {
+        return Err(ApiError::BadRequest(
+            "the first turn of a conversation cannot be forked".to_string(),
+        ));
+    };
 
     let turn_id = request
         .turn_id
@@ -423,7 +436,7 @@ async fn create_fork(
         &state,
         &id,
         &turn_id,
-        Some(request.parent_turn_id.clone()),
+        Some(parent_turn_id.clone()),
         "user",
         &conversation.system_prompt,
         &conversation.model_id,
@@ -444,7 +457,7 @@ async fn create_fork(
     Ok(Json(TurnDto {
         id: turn_id.clone(),
         conversation_id: id,
-        parent_turn_id: Some(request.parent_turn_id),
+        parent_turn_id: Some(parent_turn_id),
         role: "user".to_string(),
         system_prompt: conversation.system_prompt,
         model_id: conversation.model_id,
@@ -617,21 +630,21 @@ async fn load_conversation(
     Ok(row)
 }
 
-/// The role of a turn, if it belongs to the conversation.
-async fn turn_role(
+/// A turn's role and parent, if it belongs to the conversation.
+async fn turn_role_and_parent(
     state: &AppState,
     conversation_id: &str,
     turn_id: &str,
-) -> Result<Option<String>, ApiError> {
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM turns WHERE id = $1 AND conversation_id = $2",
+) -> Result<Option<(String, Option<String>)>, ApiError> {
+    let turn: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT role, parent_turn_id FROM turns WHERE id = $1 AND conversation_id = $2",
     )
     .bind(turn_id)
     .bind(conversation_id)
     .fetch_optional(&state.pool)
     .await?;
 
-    Ok(role)
+    Ok(turn)
 }
 
 async fn ensure_turn_in_conversation(
