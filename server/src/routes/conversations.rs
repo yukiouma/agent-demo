@@ -51,6 +51,7 @@ pub fn router() -> Router<AppState> {
         .route("/conversations/{id}/fork", post(create_fork))
         .route("/conversations/{id}/branch", post(switch_branch))
         .route("/conversations/{id}/turns", post(insert_turn))
+        .route("/conversations/{id}/summaries", post(insert_summary))
 }
 
 // --- Rows -------------------------------------------------------------------
@@ -250,10 +251,17 @@ async fn get_conversation(
         .filter_map(|id| by_id.get(id).map(|turn| (*turn).clone()))
         .collect();
 
+    // A summary covers a prefix of a branch, so it is useful only if the
+    // branch passes through the turn it covers. The summaries of other
+    // branches are kept — a fork below an old cut may need one — but they are
+    // not this branch's.
+    let summaries = load_summaries(&state, &id, &path_ids).await?;
+
     Ok(Json(ConversationDetail {
         conversation: conversation_dto(&row, preview),
         turns,
         path,
+        summaries,
     }))
 }
 
@@ -602,6 +610,95 @@ async fn insert_turn(
 
 // --- Helpers ----------------------------------------------------------------
 
+/// Records the agent's account of the turns below a point on a branch.
+///
+/// The desktop app writes it, because it is the one that talks to the model
+/// and so the one that can ask for a summary. The turns are not touched: a
+/// summary is the agent's view of them, not a replacement for them.
+async fn insert_summary(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    user: AuthUser,
+    Json(request): Json<InsertSummaryRequest>,
+) -> Result<(StatusCode, Json<SummaryDto>), ApiError> {
+    load_conversation(&state, &id, &user.id).await?;
+    ensure_turn_in_conversation(&state, &id, &request.upto_turn_id).await?;
+
+    let row = sqlx::query_as::<_, (String, String, String, String, DateTime<Utc>)>(
+        "INSERT INTO summaries (id, conversation_id, upto_turn_id, text)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (conversation_id, upto_turn_id)
+         DO UPDATE SET text = EXCLUDED.text, created_at = now()
+         RETURNING id, conversation_id, upto_turn_id, text, created_at",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&id)
+    .bind(&request.upto_turn_id)
+    .bind(&request.text)
+    .fetch_one(&state.pool)
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SummaryDto {
+            id: row.0,
+            conversation_id: row.1,
+            upto_turn_id: row.2,
+            text: row.3,
+            created_at: row.4,
+        }),
+    ))
+}
+
+/// The summaries that cover a prefix of the given path.
+///
+/// A summary is keyed by the turn it covers through, and a prefix is named by
+/// its last turn, so a summary belongs to a branch exactly when the branch
+/// passes through that turn. They come back shallowest cut first, because the
+/// app picks the least compaction that fits.
+async fn load_summaries(
+    state: &AppState,
+    conversation_id: &str,
+    path_ids: &[&str],
+) -> Result<Vec<SummaryDto>, ApiError> {
+    let rows = sqlx::query_as::<_, (String, String, String, String, DateTime<Utc>)>(
+        "SELECT id, conversation_id, upto_turn_id, text, created_at
+         FROM summaries
+         WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let depth: std::collections::HashMap<&str, usize> = path_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
+
+    let mut summaries: Vec<SummaryDto> = rows
+        .into_iter()
+        .filter_map(|(id, conversation_id, upto_turn_id, text, created_at)| {
+            depth.get(upto_turn_id.as_str())?;
+            Some(SummaryDto {
+                id,
+                conversation_id,
+                upto_turn_id,
+                text,
+                created_at,
+            })
+        })
+        .collect();
+
+    summaries.sort_by_key(|summary| {
+        depth
+            .get(summary.upto_turn_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+
+    Ok(summaries)
+}
 /// Builds the wire representation of a conversation.
 fn conversation_dto(row: &ConversationRow, preview: Option<String>) -> ConversationDto {
     ConversationDto {

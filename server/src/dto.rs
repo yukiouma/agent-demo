@@ -17,6 +17,10 @@ pub struct ModelDto {
     /// The model id sent to the LLM endpoint, e.g. `gpt-oss:20b`.
     pub id: String,
     pub display_name: String,
+    /// How many tokens the model can hold at once — its prompt plus its
+    /// answer. `None` when the catalogue does not know, and the app then
+    /// assumes a conservative window.
+    pub context_window: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +66,24 @@ pub struct ConversationDetail {
     pub turns: Vec<TurnDto>,
     /// The active branch's turns, oldest first.
     pub path: Vec<TurnDto>,
+    /// The summaries that cover a prefix of the active branch, shallowest
+    /// cut first. A summary is only useful if the branch passes through the
+    /// turn it covers, so a summary of another branch is not here.
+    pub summaries: Vec<SummaryDto>,
+}
+
+/// The agent's account of the turns below a point on a branch.
+///
+/// It is what the agent is given in place of those turns when the branch no
+/// longer fits the model's context window. The turns themselves are unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryDto {
+    pub id: String,
+    pub conversation_id: String,
+    /// The last turn the summary covers.
+    pub upto_turn_id: String,
+    pub text: String,
+    pub created_at: DateTime<Utc>,
 }
 
 // --- requests ---------------------------------------------------------------
@@ -108,6 +130,17 @@ pub struct ForkRequest {
 #[derive(Deserialize)]
 pub struct SwitchBranchRequest {
     pub leaf_turn_id: String,
+}
+
+/// A summary of the turns below a point on a branch.
+///
+/// The desktop app writes it: it is the one that talks to the model, and so
+/// the one that can ask for a summary.
+#[derive(Deserialize)]
+pub struct InsertSummaryRequest {
+    /// The last turn the summary covers.
+    pub upto_turn_id: String,
+    pub text: String,
 }
 
 /// A turn and its parts, written in one transaction.

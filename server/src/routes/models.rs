@@ -11,15 +11,19 @@ async fn list_models(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> Result<Json<Vec<ModelDto>>, ApiError> {
-    let rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT id, display_name FROM models ORDER BY display_name",
+    let rows = sqlx::query_as::<_, (String, String, Option<i32>)>(
+        "SELECT id, display_name, context_window FROM models ORDER BY display_name",
     )
     .fetch_all(&state.pool)
     .await?;
 
     Ok(Json(
         rows.into_iter()
-            .map(|(id, display_name)| ModelDto { id, display_name })
+            .map(|(id, display_name, context_window)| ModelDto {
+                id,
+                display_name,
+                context_window,
+            })
             .collect(),
     ))
 }
