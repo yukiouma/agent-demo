@@ -4,6 +4,7 @@
 //!
 //!     cargo run -p agent-demo --example end_to_end -- "What is 2+3? Use the sum tool."
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use agent_demo_lib::agent::EventSink;
@@ -297,11 +298,26 @@ async fn main() -> anyhow::Result<()> {
             ));
         }
 
+        // The user is told while the agent's view is being shortened, so the
+        // notice opens and closes with the compaction itself.
+        let notices_opened = Arc::new(AtomicUsize::new(0));
+        let notices_closed = Arc::new(AtomicUsize::new(0));
+
         for (index, message) in messages.iter().enumerate() {
             println!("\n--- compaction run {} ---", index + 1);
 
-            let compaction_sink: EventSink = Arc::new(|event| match event {
-                AgentEvent::Compacting => eprintln!("[compacting the conversation]"),
+            let opened = Arc::clone(&notices_opened);
+            let closed = Arc::clone(&notices_closed);
+
+            let compaction_sink: EventSink = Arc::new(move |event| match event {
+                AgentEvent::CompactionStarted { attempt } => {
+                    opened.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("[compacting the agent's view: {attempt:?}]")
+                }
+                AgentEvent::CompactionFinished => {
+                    closed.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("[the agent's view is shortened]")
+                }
                 AgentEvent::TextDelta { text } => print!("{text}"),
                 AgentEvent::Error { message } => eprintln!("[error] {message}"),
                 _ => {}
@@ -345,6 +361,20 @@ async fn main() -> anyhow::Result<()> {
 
         if !after_compaction.path.iter().any(|turn| turn.role == "agent") {
             anyhow::bail!("the agent did not answer after the branch was compacted");
+        }
+
+        // The user was told while it happened, and the notice was closed when
+        // the compaction was over: a notice left open would claim the agent
+        // was still summarising while it was answering.
+        let opened = notices_opened.load(Ordering::Relaxed);
+        let closed = notices_closed.load(Ordering::Relaxed);
+
+        if opened == 0 {
+            anyhow::bail!("the branch was compacted, but the user was never told");
+        }
+
+        if opened != closed {
+            anyhow::bail!("{opened} compaction notices were opened and {closed} were closed");
         }
 
         // The turns a summary covers are still there: a summary is the

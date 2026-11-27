@@ -11,12 +11,16 @@ pub enum AgentEvent {
     /// The agent's reply turn exists; every later event belongs to it.
     RunStarted { turn_id: String },
 
-    /// The branch is too long for the model's window, so the agent is being
-    /// given a summary of its older turns before the run starts.
+    /// The agent's view of the branch is being shortened: the agent is being
+    /// given a summary of the branch's older turns.
     ///
     /// This is a note for the user rather than part of the conversation: the
     /// summary itself is not a turn, and the turns it covers are unchanged.
-    Compacting,
+    CompactionStarted { attempt: CompactionAttempt },
+
+    /// The agent's view of the branch has been shortened; the summary is
+    /// written and the run carries on.
+    CompactionFinished,
 
     /// A text or reasoning block opened.
     BlockStarted { kind: String },
@@ -43,6 +47,21 @@ pub enum AgentEvent {
     Error { message: String },
 }
 
+/// Why the agent's view of the branch is being shortened.
+///
+/// The conversation itself is not shortened either way: it is the agent's view
+/// of it that is, and this says which of the two occasions it is.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompactionAttempt {
+    /// The branch does not fit the model's window, so it is shortened before
+    /// the run starts.
+    Planned,
+    /// The provider refused the request as too long, so the branch is
+    /// shortened again and the run is tried once more.
+    Retry,
+}
+
 impl AgentEvent {
     pub fn block_started(kind: &str) -> Self {
         AgentEvent::BlockStarted {
@@ -54,5 +73,33 @@ impl AgentEvent {
         AgentEvent::BlockEnded {
             kind: kind.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frontend mirrors these types by hand, so the wire format is a
+    /// contract between the two sides and worth pinning.
+    #[test]
+    fn the_compaction_events_say_which_attempt_it_is() {
+        let started = serde_json::to_string(&AgentEvent::CompactionStarted {
+            attempt: CompactionAttempt::Planned,
+        })
+        .unwrap();
+
+        assert_eq!(started, r#"{"type":"compactionStarted","attempt":"planned"}"#);
+
+        let retried = serde_json::to_string(&AgentEvent::CompactionStarted {
+            attempt: CompactionAttempt::Retry,
+        })
+        .unwrap();
+
+        assert_eq!(retried, r#"{"type":"compactionStarted","attempt":"retry"}"#);
+
+        let finished = serde_json::to_string(&AgentEvent::CompactionFinished).unwrap();
+
+        assert_eq!(finished, r#"{"type":"compactionFinished"}"#);
     }
 }

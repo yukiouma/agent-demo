@@ -25,7 +25,10 @@ async fn main() -> anyhow::Result<()> {
 
     let sink: EventSink = Arc::new(|event| match event {
         AgentEvent::RunStarted { turn_id } => eprintln!("[run {turn_id}]"),
-        AgentEvent::Compacting => eprintln!("[compacting the conversation]"),
+        AgentEvent::CompactionStarted { attempt } => {
+            eprintln!("[compacting the agent's view: {attempt:?}]")
+        }
+        AgentEvent::CompactionFinished => eprintln!("[the agent's view is shortened]"),
         AgentEvent::BlockStarted { kind } => eprintln!("[{kind} start]"),
         AgentEvent::ReasoningDelta { text } => eprint!("[thinking] {text}"),
         AgentEvent::TextDelta { text } => print!("{text}"),

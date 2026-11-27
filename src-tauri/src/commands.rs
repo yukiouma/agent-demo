@@ -7,7 +7,7 @@ use crate::dto::{
     ConversationDetail, ConversationDto, InsertTurnRequest, ModelDto, PartPayload, SummaryDto,
     TurnDto, UserDto,
 };
-use crate::events::AgentEvent;
+use crate::events::{AgentEvent, CompactionAttempt};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -258,7 +258,16 @@ pub async fn run_turn(
     let mut raw = plan.raw.clone();
 
     if let Some(seal) = &plan.seal {
-        match write_summary(state, &conversation_id, &user_turn.model_id, seal, &sink).await {
+        match write_summary(
+            state,
+            &conversation_id,
+            &user_turn.model_id,
+            seal,
+            CompactionAttempt::Planned,
+            &sink,
+        )
+        .await
+        {
             Ok(written) => {
                 summaries.push(written.clone());
                 summary = Some(written);
@@ -301,7 +310,16 @@ pub async fn run_turn(
         let retry = compact::plan(&history_turns, &summaries, room / 2, summary_room);
 
         if let Some(seal) = &retry.seal {
-            match write_summary(state, &conversation_id, &user_turn.model_id, seal, &sink).await {
+            match write_summary(
+                state,
+                &conversation_id,
+                &user_turn.model_id,
+                seal,
+                CompactionAttempt::Retry,
+                &sink,
+            )
+            .await
+            {
                 Ok(written) => {
                     summaries.push(written.clone());
                     summary = Some(written);
@@ -417,24 +435,32 @@ fn agent_history(summary: Option<&SummaryDto>, raw: &[TurnDto]) -> Vec<Message> 
 
 /// Asks the model for a summary of the turns it cannot be sent, and records
 /// it.
+///
+/// The user is told while it happens: the summary takes a few seconds to
+/// write, and the silence would otherwise read as a hang.
 async fn write_summary(
     state: &AppState,
     conversation_id: &str,
     model_id: &str,
     seal: &compact::Seal,
+    attempt: CompactionAttempt,
     sink: &EventSink,
 ) -> Result<SummaryDto, String> {
-    sink(AgentEvent::Compacting);
+    sink(AgentEvent::CompactionStarted { attempt });
 
     let text = compact::summarise(&state.config, model_id, seal)
         .await
         .map_err(|error| format!("could not summarise the conversation: {error}"))?;
 
-    state
+    let summary = state
         .server
         .post_summary(conversation_id, &seal.upto_turn_id, &text)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+
+    sink(AgentEvent::CompactionFinished);
+
+    Ok(summary)
 }
 
 /// Fails the run with an error, recording it as an agent turn.
