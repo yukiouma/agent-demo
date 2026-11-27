@@ -43,13 +43,30 @@ async fn main() -> anyhow::Result<()> {
     println!("\nconversation: {}", conversation.id);
 
     // A conversation created without a prompt holds the default one, not a
-    // blank prompt.
-    println!("system prompt: {:?}", conversation.system_prompt);
-    if conversation.system_prompt != "You are a helpful assistant" {
-        anyhow::bail!(
-            "expected the default system prompt, got {:?}",
-            conversation.system_prompt
-        );
+    // blank prompt. The prompt is the conversation's system turn.
+    let detail = state.server.get_conversation(&conversation.id).await?;
+
+    let system_turn = detail
+        .path
+        .iter()
+        .find(|turn| turn.role == "system")
+        .expect("the conversation has a system turn");
+
+    let system_prompt = system_turn
+        .parts
+        .iter()
+        .filter(|part| part.kind == "text")
+        .filter_map(|part| part.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    println!("system prompt: {system_prompt:?}");
+    if system_prompt != "You are a helpful assistant" {
+        anyhow::bail!("expected the default system prompt, got {system_prompt:?}");
+    }
+
+    if system_turn.parent_turn_id.is_some() {
+        anyhow::bail!("the system turn is not the root of the tree");
     }
 
     let prompt = std::env::args()
@@ -102,64 +119,15 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // The first turn of a conversation has nothing above it to share, so
-    // there is no branch to make from it.
-    let first_user_turn = detail
+    // Fork from the first user turn. The system turn is above it, so there is
+    // something to share: the fork takes the first message's place, and the
+    // system turn becomes the branch point.
+    let fork_from = detail
         .path
         .iter()
         .find(|turn| turn.role == "user")
         .map(|turn| turn.id.clone())
         .expect("the conversation has a user turn");
-
-    println!("\n\n--- forking the first turn ---");
-
-    match state
-        .server
-        .post_fork(
-            &conversation.id,
-            &first_user_turn,
-            "not this one",
-            &uuid::Uuid::new_v4().to_string(),
-        )
-        .await
-    {
-        Ok(_) => anyhow::bail!("forking the first turn was accepted"),
-        Err(error) => println!("forking the first turn: refused — {error}"),
-    }
-
-    // A second question, so that the first one has something above it.
-    println!("\n\n--- second message ---");
-
-    let second_sink: EventSink = Arc::new(|event| match event {
-        AgentEvent::TextDelta { text } => print!("{text}"),
-        AgentEvent::ToolCall { tool_name, .. } => eprintln!("[tool] {tool_name}"),
-        AgentEvent::Error { message } => eprintln!("[error] {message}"),
-        _ => {}
-    });
-
-    run_turn(
-        &state,
-        conversation.id.clone(),
-        None,
-        "And what is 2 minus 1?".to_string(),
-        uuid::Uuid::new_v4().to_string(),
-        second_sink,
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("second run failed: {error}"))?;
-
-    // Fork from the second user turn: the new turn takes its place, so it
-    // shares everything above it and the original turn and its reply leave
-    // the branch.
-    let after_second = state.server.get_conversation(&conversation.id).await?;
-
-    let fork_from = after_second
-        .path
-        .iter()
-        .filter(|turn| turn.role == "user")
-        .nth(1)
-        .map(|turn| turn.id.clone())
-        .expect("the conversation has a second user turn");
 
     println!("\n\n--- forking from {fork_from} ---");
 
