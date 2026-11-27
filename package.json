@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "check:mapping": "rm -rf /tmp/mapping-check && tsc scripts/check-mapping.ts src/chat/mapEvents.ts src/chat/mapParts.ts src/chat/transcript.ts src/tauri/events.ts src/tauri/commands.ts --ignoreConfig --outDir /tmp/mapping-check --module commonjs --target es2022 --moduleResolution node --skipLibCheck --ignoreDeprecations 6.0 && node /tmp/mapping-check/scripts/check-mapping.js"
+    "check:mapping": "rm -rf /tmp/mapping-check && tsc scripts/check-mapping.ts src/chat/mapEvents.ts src/chat/mapParts.ts src/chat/transcript.ts src/tauri/events.ts src/tauri/commands.ts --ignoreConfig --outDir /tmp/mapping-check --module commonjs --target es2022 --moduleResolution node --skipLibCheck --ignoreDeprecations 6.0 && node /tmp/mapping-check/scripts/check-mapping.js",
+    "check:composer": "rm -rf /tmp/composer-check && tsc scripts/check-composer.tsx src/chat/composer.tsx --ignoreConfig --jsx react-jsx --outDir /tmp/composer-check --module commonjs --target es2022 --moduleResolution node --skipLibCheck --ignoreDeprecations 6.0 && NODE_PATH=./node_modules node /tmp/composer-check/scripts/check-composer.js"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

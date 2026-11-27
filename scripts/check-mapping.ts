@@ -112,6 +112,21 @@ check(
   finish,
 );
 
+// The compaction events are a note for the user, not part of the message: the
+// summary is not a turn, and the turns it covers are unchanged. So they map
+// to no chunks at all, and the adapter takes them out of the stream before it
+// reaches the mapper.
+const { chunks: compactionChunks } = mapAll([
+  { type: 'compactionStarted', attempt: 'planned' },
+  { type: 'compactionFinished' },
+]);
+
+check(
+  'the compaction is not part of the message',
+  compactionChunks.length === 0,
+  compactionChunks,
+);
+
 console.log('\nstored turns -> message parts');
 
 const turn: Turn = {
