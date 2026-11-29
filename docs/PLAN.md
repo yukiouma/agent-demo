@@ -41,7 +41,13 @@ The LLM is Ollama, reached through its Anthropic-compatible `POST /v1/messages` 
 
 ## 2. Database
 
-Single migration, `server/migrations/0001_init.sql`, applied by `sqlx::migrate!` at startup. The migration creates **tables only** — the `agent_demo` database already exists and is used as-is; nothing in the server creates or drops a database.
+> **The authoritative description of the data model is [data-model.md](./data-model.md).**
+> This section is the plan-time view; that one is written from the migrations,
+> the route handlers, and the running database, and records where they
+> disagree. For a portable spec of the same model — data model, HTTP contract
+> and use cases — see [server-design.md](./server-design.md).
+
+The migrations, `server/migrations/0001_init.sql` first, applied by `sqlx::migrate!` at startup. The migration creates **tables only** — the `agent_demo` database already exists and is used as-is; nothing in the server creates or drops a database.
 
 A second migration, `server/migrations/0002_default_system_prompt.sql`, gives every conversation a system prompt: it sets the column default and backfills the conversations that hold a blank one. A third, `server/migrations/0003_system_prompt_is_the_root_turn.sql`, moves the prompt out of the conversation row and into the tree. A fourth, `server/migrations/0004_compaction.sql`, adds the model's context window and the summaries.
 
